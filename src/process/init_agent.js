@@ -1,6 +1,11 @@
 import { Agent } from '../agent/agent.js';
 import { serverProxy } from '../agent/mindserver_proxy.js';
 import yargs from 'yargs';
+import root_settings from '../../settings.js';
+
+// (v5) The switches of the new parts are read from the root settings.js. main.js fills only its own copy with SETTINGS_JSON, and
+// this bot is another process: without this line every switch had its default in the code (found 30 Dec).
+if (process.env.SETTINGS_JSON) Object.assign(root_settings, JSON.parse(process.env.SETTINGS_JSON));
 
 const args = process.argv.slice(2);
 if (args.length < 1) {

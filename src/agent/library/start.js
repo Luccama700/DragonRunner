@@ -13,6 +13,8 @@ import pf from 'mineflayer-pathfinder';
 import * as skills from './skills.js';
 import * as world from './world.js';
 import * as mc from '../../utils/mcdata.js';
+import { snowballsOn } from './snowballs.js';
+import { on } from './v5_switch.js';
 import { dryLand, groundAt, hasRoof, placesToLook, searchBelow, sinkShaft, seenOres } from './search.js';
 import { findSeenBlocks, isKnown, knowsMob } from './sight.js';
 import { declareWait } from './progress.js';
@@ -78,6 +80,11 @@ export function doorPicks({ have, uses }) {
 const CAST_TRIES = 3; // casts at one pool that began no frame, each from another place
 const FEATHERS = 7, FEATHER_NEAR = 24; // for 28 arrows, and the blocks to a chicken that is worth it for them alone
 const GRAVEL = 12;              // for that: one dig in ten gives a flint, the others give the gravel back
+// (4.9) "arrows_early": on the land before the first way down it takes the gravel it sees within a short walk, a few blocks, for the flint of the
+// arrows and the lighter, and makes arrows and the bow of what is there. Two minutes in all, by day only. Tries 4 and 5 and the record run came
+// to the End with too few arrows for the crystals
+export const ARROWS_EARLY_MS = 120000, GRAVEL_WALK = 16, GRAVEL_FEW = 4;
+const EARLY_LEFT = 60000, EARLY_LAST = 15000, EARLY_LEAST = 20000; // of the call; of the two minutes, for a stop to begin; and what a stop that brought nothing costs
 // for the Nether, whose hunts and tunnels wear some 330 uses in ten minutes, two and a half stone ones: with the sticks to take along that is ten for
 // the 35 minutes there and a few to spare. Two went in with less and stood there with none after 25 and 35 minutes
 const STONE_PICKS = 6;
@@ -773,14 +780,15 @@ export async function intoCover(bot, { down = y => sinkShaft(bot, y, () => false
 
 const SOON = 40; // seconds the furnaces still take: about two legs of a tunnel, one away and one back
 const SLOTS_FREE = 4; // (r4) four, not two: one stood at its lava pool with a diamond pickaxe and no room for obsidian, ingots or a table
-const JUNK = /_seeds$|^(rotten_flesh|moss_block|moss_carpet|clay_ball|clay|leaf_litter|pointed_dripstone|dripstone_block|raw_copper|redstone|lapis_lazuli|spider_eye|poisonous_potato|rail|glow_lichen|amethyst_shard|calcite|smooth_basalt|sandstone|sand|red_sand|snowball|kelp|seagrass|vine|azalea|flowering_azalea|glow_berries|short_grass|fern|bone|gunpowder)$|_sapling$|_tulip$|^(poppy|dandelion|cornflower|azure_bluet|oxeye_daisy|allium)$/;
+const JUNK = /_seeds$|^(rotten_flesh|moss_block|moss_carpet|clay_ball|clay|leaf_litter|pointed_dripstone|dripstone_block|raw_copper|redstone|lapis_lazuli|spider_eye|poisonous_potato|rail|glow_lichen|amethyst_shard|calcite|smooth_basalt|sandstone|sand|red_sand|kelp|seagrass|vine|azalea|flowering_azalea|glow_berries|short_grass|fern|bone|gunpowder)$|_sapling$|_tulip$|^(poppy|dandelion|cornflower|azure_bluet|oxeye_daisy|allium)$/;
+const isJunk = name => JUNK.test(name) || (name === 'snowball' && !snowballsOn()); // (4.9) snowballs are kept for the crystals
 /** What goes to free so many slots, the most useless first: {name: count}. Of stone what the walls take stays, of dirt 32, of gravel what flint takes. */
 export function surplus(have, slots) {
     const out = {}, stacks = (count) => Math.ceil(count / 64);
     const drop = (name, keep = 0) => { const gone = Math.max(0, (have[name] ?? 0) - keep), won = stacks(have[name] ?? 0) - stacks(Math.min(keep, have[name] ?? 0)); if (slots > 0 && won > 0) { out[name] = gone; slots -= won; } };
     const kept = ['cobblestone', 'cobbled_deepslate'].reduce((all, name) => all + (have[name] ?? 0), 0);
     // moss and clay are its walls where there is no stone
-    for (const name of Object.keys(have).filter(name => JUNK.test(name))) drop(name, kept < 64 && /^(moss_block|clay|clay_ball)$/.test(name) ? 64 : 0);
+    for (const name of Object.keys(have).filter(name => isJunk(name))) drop(name, kept < 64 && /^(moss_block|clay|clay_ball)$/.test(name) ? 64 : 0);
     drop('gravel', (have.flint ?? 0) + inArrows(have) < FLINTS - 1 ? GRAVEL : 0); // the flint for the arrows comes out of it too
     if (kept >= 64) for (const name of ['granite', 'diorite', 'andesite', 'tuff']) drop(name);
     drop('dirt', 32);
@@ -822,7 +830,7 @@ export function nicheLine(bot) {
 }
 /** What of the junk goes into the niche, the most useless first, two heaps at the most, and the junk that closes it: a block of it, or null for a stone. */
 export function junkPlan(have) {
-    const names = Object.keys(surplus(have, 2)).filter(name => JUNK.test(name) || name === 'gravel');
+    const names = Object.keys(surplus(have, 2)).filter(name => isJunk(name) || name === 'gravel');
     const wall = names.find(name => JUNK_BLOCKS.test(name)) ?? null;
     return { toss: names.slice(0, 2), wall };
 }
@@ -2173,14 +2181,16 @@ const STEPS = {
             !wornBy(bot).some(worn => worn.endsWith(name.replace('iron', '')))) await skills.equip(bot, name);
     },
     async boat(bot, { num }) { await atTable(bot, async () => { await planks(bot, 5 * num); const wood = Object.entries(counts(bot)).find(([name, count]) => /_planks$/.test(name) && count >= 5)?.[0]; if (wood) await craft(bot, wood === 'bamboo_planks' ? 'bamboo_raft' : wood.replace('_planks', '_boat'), num); }); },
-    async flint(bot, { num = 1 }, left) {
+    async flint(bot, { num = 1, near = false }, left) {
         // flintFromGravel puts down and digs what is carried, so some has to be carried first
         const had = counts(bot).flint ?? 0;
+        // (4.9) "arrows_early": a few of the gravel that is seen within a short walk, and no further
+        if (near) { if ((counts(bot).gravel ?? 0) < GRAVEL_FEW) await gravelNear(bot, GRAVEL_FEW - (counts(bot).gravel ?? 0), seconds(left, 25)); }
         // the one for the lighter is looked for, the others come from what is in sight
-        if ((counts(bot).gravel ?? 0) < (num > 1 ? GRAVEL : 1)) await collectDry(bot, 'gravel', num > 1 ? GRAVEL - (counts(bot).gravel ?? 0) : 2, seconds(left, 60));
+        else if ((counts(bot).gravel ?? 0) < (num > 1 ? GRAVEL : 1)) await collectDry(bot, 'gravel', num > 1 ? GRAVEL - (counts(bot).gravel ?? 0) : 2, seconds(left, 60));
         if ((counts(bot).flint ?? 0) >= had + num || !counts(bot).gravel || bot.interrupt_code) return;
         if (!counts(bot).stone_shovel && (counts(bot).stick ?? 0) >= 5 && counts(bot).cobblestone) await atTable(bot, () => craft(bot, 'stone_shovel'));
-        if (!bot.interrupt_code) await skills.flintFromGravel(bot, num, seconds(left, num > 1 ? 45 : 120));
+        if (!bot.interrupt_code) await skills.flintFromGravel(bot, num, seconds(left, near ? 40 : num > 1 ? 45 : 120));
     },
     async water(bot, _step, left) { await findWater(bot, left); },
     async pool(bot, _step, left) {
@@ -2580,6 +2590,62 @@ export function heldUp(state, skip = new Set()) {
     const { have, given_up } = state;
     if (state.portal || (state.cast ? canCast(have) : (have.obsidian ?? 0) >= OBSIDIAN_WANTED && have.flint_and_steel)) return false;
     return ['iron', 'smelt', 'coal', 'wood', 'blocks', 'pickaxe', 'craft', 'water', 'flint', 'pour', 'diamonds', 'obsidian', 'portal'].some(step => given_up.has(step) && !skip.has(step));
+}
+
+/** (4.9) The gravel that is seen (a clear line from its eyes, see sight.js) within a short walk, dry and out of bad air. The nearest first. */
+export function gravelSeen(bot, find = findSeenBlocks) {
+    const me = bot.entity.position;
+    return find(bot, { matching: [bot.registry.blocksByName.gravel.id], maxDistance: GRAVEL_WALK, count: 40 }).filter(cell => cell.distanceTo(me) <= GRAVEL_WALK && !nearBadAir(bot, cell));
+}
+/** Some of it: all other gravel that is seen is left alone, so there is no walk further than GRAVEL_WALK. */
+async function gravelNear(bot, num, max_seconds) {
+    const from = bot.entity.position.clone(), end = Date.now() + max_seconds * 1000, had = counts(bot).gravel ?? 0;
+    // one at a time, and what is seen is sorted anew each time from where it began: gravel that comes into view further off is left too
+    for (let i = 0; i < num && Date.now() < end - 2000 && !bot.interrupt_code; i++) {
+        const cells = findSeenBlocks(bot, { matching: [bot.registry.blocksByName.gravel.id], maxDistance: 64, count: 1500 }), wet = wetCells(bot);
+        const exclude = leftAlone(cells, wet, cell => cell.distanceTo(from) > GRAVEL_WALK || nearBadAir(bot, cell) || wet.deep(cell));
+        if (exclude.length >= cells.length) break;
+        if (!await skills.collectBlock(bot, 'gravel', 1, exclude.length ? exclude : null, Math.max(5, Math.round((end - Date.now()) / 1000)))) break;
+    }
+    return (counts(bot).gravel ?? 0) > had;
+}
+/** The flint still to get: seven for 28 arrows and one for the lighter, less what is carried and what went into arrows and the lighter. */
+export const flintWanted = (have) => Math.max(0, FLINTS - (have.flint ?? 0) - inArrows(have) - (have.flint_and_steel ? 1 : 0));
+/** Whether arrows or the bow can be made now, with a table or the planks for one. */
+export function kitMakeable(state) {
+    const have = state.have, planks = planksIn(have);
+    const bow = state.end_kit !== false && (have.string ?? 0) >= BOW_STRING && !have.bow && (have.stick ?? 0) + 2 * planks >= 3;
+    return (arrowsFrom(state) > 0 || bow) && !!(have.crafting_table || planks >= TABLE);
+}
+/**
+ * (4.9) "arrows_early": what there is to do for the bow and the arrows between two steps, 'flint', 'craft' or null. On the land before the first
+ * way down, by day, with a minute of the call left and while its two minutes (kept on the bot, over all calls) are not used up. Flint only where
+ * gravel is carried or seen within GRAVEL_WALK: nothing is looked for. Off: never.
+ */
+export function arrowsEarlyDue(bot, run, left, { state = null, seen = gravelSeen, deep = isDeep } = {}) {
+    if (!on('arrows_early') || !String(bot.game?.dimension ?? '').includes('overworld') || !byDay(bot) || deep(bot) || run?.went_down) return null;
+    if ((bot.arrows_early_ms ?? 0) > ARROWS_EARLY_MS - EARLY_LAST || left() < EARLY_LEFT) return null;
+    state ??= { ...lookAtSelf(bot), end_kit: run?.end_kit !== false };
+    if (flintWanted(state.have) > 0 && ((state.have.gravel ?? 0) > 0 || seen(bot).length > 0)) return 'flint';
+    return kitMakeable(state) ? 'craft' : null;
+}
+/** That stop: the 'flint' step with gravel from near by only, and the 'arrows' step. Its time goes off the two minutes, and it has a line of its own. */
+export async function arrowsEarlyStop(bot, run, what, left, { steps = STEPS, self = lookAtSelf, tell = (text) => console.log(`getReadyForNether ${bot.username}: ${text}`) } = {}) {
+    const began = Date.now(), before = counts(bot), spent = bot.arrows_early_ms ?? 0;
+    Object.assign(run, { step: 'arrows_early', step_began: began });
+    const rest = () => Math.min(left() - EARLY_LEFT / 2, ARROWS_EARLY_MS - spent - (Date.now() - began));
+    await quietly(bot, async () => {
+        if (what === 'flint') await steps.flint(bot, { num: flintWanted(before), near: true }, rest);
+        if (!bot.interrupt_code && kitMakeable({ ...self(bot), end_kit: run.end_kit !== false })) await steps.arrows(bot, {}, rest);
+    });
+    const have = counts(bot), flint = (have.flint ?? 0) - (before.flint ?? 0), arrows = (have.arrow ?? 0) - (before.arrow ?? 0), bow = !before.bow && !!have.bow;
+    const gained = flint > 0 || arrows > 0 || bow || (have.gravel ?? 0) > (before.gravel ?? 0);
+    // a stop that brought nothing costs twenty seconds at least: the same gravel is not tried for ever
+    bot.arrows_early_ms = spent + Math.max(Date.now() - began, gained ? 0 : EARLY_LEAST);
+    const line = `ARROWS EARLY: took ${Math.max(0, flint)} flint (${have.flint ?? 0} carried, ${have.gravel ?? 0} gravel) / ${have.feather ?? 0} feathers kept / ${have.string ?? 0} string / ${bow ? 'bow made' : have.bow ? 'bow carried' : 'no bow yet'} / ${arrows > 0 ? `${arrows} arrows made, ` : ''}${have.arrow ?? 0} arrows; ${Math.round(bot.arrows_early_ms / 1000)} s of its ${ARROWS_EARLY_MS / 1000}`;
+    run.did?.push(line);
+    tell(line);
+    return line;
 }
 
 const STRING_LEFT = 90000; // of the call, or a fight for it would run over its end
@@ -3009,6 +3075,10 @@ export async function getReadyForNether(bot, max_minutes = 9, first = null, skip
             }
             if (stringDue(bot, left)) await stringStop(bot);
             if (bot.interrupt_code) { why_ended = 'It was cut while it went for string'; break; }
+            // (4.9) "arrows_early": flint from gravel in sight and near, and the arrows and the bow of what is there
+            const early = arrowsEarlyDue(bot, run, left);
+            if (early) await arrowsEarlyStop(bot, run, early, left);
+            if (bot.interrupt_code) { why_ended = 'It was cut while it took flint for its arrows'; break; }
             if (bot.own_furnaces?.size) await quietly(bot, () => takeUpOvens(bot));
             // whatever comes next under the ground, it takes blocks to be closed
             if (!hasLeg(bot) && isDeep(bot) && underWay(bot, counts(bot), atWork(bot)) && !bot.interrupt_code) await quietly(bot, () => stockUp(bot, left() / 1000));
