@@ -3,7 +3,6 @@ import { AsyncLocalStorage } from 'async_hooks';
 import * as mc from '../utils/mcdata.js';
 import { inventoryChange, inventoryNow } from './wake.js';
 import { ProgressWatch } from './library/progress.js';
-import { on as v5on } from './library/v5_switch.js';
 const MAX_OUTPUT_CHARS = 2000;
 
 // (r4) The net under every action. A command waited on a promise that never settled (a dig, as a portal took the bot)
@@ -20,48 +19,13 @@ const LEFT_BEHIND = Symbol('left behind');
 // The action a piece of code runs for. One that was left behind and wakes up later reads the interrupt as set for
 // good: the next action has cleared the bot's, and the two would move the one body.
 const running = new AsyncLocalStorage();
-// (cut_net) and one that ended cut: what it started and did not wait for (a walk it took the goal from, a cell it was closing) wakes later too
-const isBehind = (run) => !!run && (!!run.left_behind || (!!run.over && cutNetOn()));
 function keepStopped(bot) {
     if (!bot || bot.keeps_stopped) return;
     let code = bot.interrupt_code;
     try {
-        Object.defineProperty(bot, 'interrupt_code', { configurable: true, enumerable: true, get: () => code || isBehind(running.getStore()), set: (value) => { code = value; } });
+        Object.defineProperty(bot, 'interrupt_code', { configurable: true, enumerable: true, get: () => code || !!running.getStore()?.left_behind, set: (value) => { code = value; } });
         Object.defineProperty(bot, 'keeps_stopped', { value: true });
     } catch (err) { /* a bot that does not let itself be changed */ }
-}
-
-// (v5, key cut_net) The net under a reflex that waits. Two runs died while "waiting for code to finish executing" was said: the action a
-// reflex had cut went on for seconds. After CUT_NET_MS the walk, the dig and the keys are let go, the action is left behind where it is
-// (as one that was given up), and the reflex goes ahead. What was left behind ends when it ends, and can not steer the body any more:
-// the calls below do nothing for it (it is known by the store it runs in, as in keepStopped; a listener of the bot's own runs in none).
-export const CUT_NET_MS = 500;
-export const cutNetOn = () => v5on('cut_net', 'on');  // 4.9: on by default
-const STEERS = { bot: ['dig', 'placeBlock', 'lookAt', 'look', 'attack', 'setControlState', 'clearControlStates', 'activateItem'], pathfinder: ['goto', 'setGoal', 'setMovements', 'stop'] };
-const ASYNC_STEERS = ['dig', 'placeBlock', 'lookAt', 'look', 'goto'];
-function keepHandsOff(bot) {
-    if (!bot || bot.keeps_hands_off) return;
-    for (const [where, names] of Object.entries(STEERS)) {
-        const owner = where === 'bot' ? bot : bot.pathfinder;
-        for (const name of names) {
-            const real = owner?.[name];
-            if (typeof real !== 'function') continue;
-            try {
-                owner[name] = function (...args) {
-                    if (!cutNetOn() || !isBehind(running.getStore())) return real.apply(this, args);
-                    if (!ASYNC_STEERS.includes(name)) return undefined;
-                    const refused = Promise.reject(new Error(`${name}: this action was left behind, and the body is not its own any more`));
-                    refused.catch(() => {}); // one that is not waited for (a look thrown in passing) must not end the process
-                    return refused;
-                };
-            } catch (err) { /* a bot that does not let itself be changed */ }
-        }
-    }
-    try { Object.defineProperty(bot, 'keeps_hands_off', { value: true }); } catch (err) { /* the same */ }
-}
-/** Lets go of the walk, the dig and the keys, now: the goal is taken away (a stop waits for the next step of the path, up to a second). */
-function letGoOfBody(bot) {
-    for (const act of [() => bot.pathfinder?.setGoal?.(null), () => bot.stopDigging?.(), () => bot.clearControlStates?.()]) { try { act(); } catch (err) { /* none under way */ } }
 }
 
 /** Whether the bot stands still on purpose in a way the progress watch does not know of: a wait it declared, or a fight. */
@@ -207,20 +171,11 @@ export class ActionManager {
         const timeout = setTimeout(() => {
             this.agent.cleanKill('Code execution refused stop after 10 seconds. Killing process.');
         }, 10000);
-        const waited_from = Date.now(), run = this.run;
         try {
             while (this.executing && (!running || this.began === running)) {
                 this.agent.requestInterrupt();
                 console.log('waiting for code to finish executing...');
                 await Promise.race([this.finished, new Promise(resolve => setTimeout(resolve, 100))]);
-                // (cut_net) a reflex does not wait longer than this for what it cut
-                if (this.executing && run?.leave && this.run === run && !run.left_behind && String(by).startsWith('mode:') && Date.now() - waited_from >= CUT_NET_MS && cutNetOn()) {
-                    console.warn(`CUT NET: ${run.label} did not let go ${Date.now() - waited_from} ms after ${by} cut it: the walk, the dig and the keys are let go, and it is left behind.`);
-                    keepHandsOff(this.agent.bot);
-                    letGoOfBody(this.agent.bot);
-                    run.leave(`it did not let go when ${by} cut it, and was left behind`);
-                    await new Promise(resolve => setTimeout(resolve, 0)); // the action manager takes note of it, and the loop ends
-                }
             }
         } finally {
             clearTimeout(timeout);
@@ -359,8 +314,6 @@ export class ActionManager {
                 output += `${output && !output.endsWith('\n') ? '\n' : ''}${name} was GIVEN UP: ${run.given_up}.${run.left_behind ? ` And ${run.left_behind}.` : ''} Look at where you are and what you carry before you go on, and do it another way.\n`;
             }
             let interrupted = this.agent.bot.interrupt_code;
-            // (cut_net) what a cut action left running finds itself stopped, and has no hand on the body
-            if (run && interrupted && cutNetOn()) { run.over = 'cut'; keepStopped(this.agent.bot); keepHandsOff(this.agent.bot); }
             let timedout = this.timedout;
             // a skill that did not do what it was asked returns false
             if (!actionLabel.startsWith('mode:')) this.outcome = { ok: result !== false && !timedout, interrupted: !!interrupted };
@@ -396,8 +349,6 @@ export class ActionManager {
                 'Stack trace:\n' + stack+'\n';
 
             let interrupted = this.agent.bot.interrupt_code;
-            // (cut_net) what a cut action left running finds itself stopped, and has no hand on the body
-            if (run && interrupted && cutNetOn()) { run.over = 'cut'; keepStopped(this.agent.bot); keepHandsOff(this.agent.bot); }
             if (!actionLabel.startsWith('mode:')) this.outcome = { ok: false, interrupted: !!interrupted };
             this.agent.clearBotLogs();
             if (!interrupted) {

@@ -18,7 +18,6 @@ import { afloat, swimTo, standsDry, toDryGround } from './afloat.js';
 import { buried } from './travel.js';
 import { byLava, damLava, frameInReach, goToFrames, leaveCellByFrames, lookFromEdges } from './by_the_portal.js';
 import { spawnState, endReadiness, watchSpawn, clickable, blockFor, placeAt, leaveCell, bedHasRoom, makeRoom, READY, goingDownNote } from './end_spawn.js';
-import { snowballsOn, CRYSTAL_SNOWBALLS } from './snowballs.js';
 
 const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const flat = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -1216,7 +1215,7 @@ function crystalsToDo(bot) {
 async function shootThemAll(bot) {
     if (!bot.interrupt_code && !canShoot(bot)) {
         await lookRound(bot, SURE_AFTER + 200);
-        log(bot, `No bow with arrows, so nothing was done.${snowballsOn() ? ' ' + CRYSTAL_SNOWBALLS : ''} ${onIsland(bot.entity.position) ? crystalReport(bot) : ''}`);
+        log(bot, `No bow with arrows, so nothing was done. ${onIsland(bot.entity.position) ? crystalReport(bot) : ''}`);
         return false;
     }
     const watch = watchOver(bot);

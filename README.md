@@ -4,6 +4,17 @@ DragonRunner is a Minecraft bot that lets a language model beat the game alone, 
 
 It is a fork of [Mindcraft](https://github.com/mindcraft-bots/mindcraft).
 
+## Versions
+
+| Version | Where | What it is |
+|---|---|---|
+| **4.8.1, stable** | branch `main`, tag `v4.8.1` | The version of the record run. A plain clone gives you this. |
+| 4.9, pre-release | branch `4.9`, tag `v4.9` | Newer parts on top of 4.8.1. It has done worse so far. |
+
+To get 4.9: `git checkout 4.9`, then `npm ci` and `node run.js 4.9`.
+
+4.9 has done worse than 4.8.1 so far. 14 tries with 4.9 and its follow-up 4.9.1 have ended. 5 of them reached the Nether. None got 14 pearls. In the same world, on the same difficulty, 4.8.1 reached the End in 4 of 4 tries. Part of that may be luck: the search for lava is the same code in both. So use 4.8.1 unless you want to work on the new parts.
+
 ## The record (WR?)
 
 **Claude Opus 5.6 killed the Ender Dragon in 1:55:28, without dying once.** 29 December 2026, version 4.8.1 (tag `v4.8.1`).
@@ -61,7 +72,7 @@ More, with all that speaks against us: [docs/RECORD.md](docs/RECORD.md).
 
 Seed: `-5682643354787210032`. The bot never sees it. For a try in our category, do not give it to the model in any form.
 
-## What the bot can do (version 4.9)
+## What the bot can do (version 4.8.1)
 
 Each line is a command the model can give, or something the body does by itself.
 
@@ -89,7 +100,6 @@ Each line is a command the model can give, or something the body does by itself.
 **Fortress and blazes**
 - `blazes`: a closed tunnel to the spawner, then a closed cell that opens one block only while a blaze is in reach.
 - It stops at 7 rods. That is enough for 14 eyes.
-- New in 4.9: with no spawner in sight it walks the floors of the fortress until it sees one.
 
 **Pearls**
 - `endermen`: hunts endermen in a warped forest with shield and sword, and stops at 14 pearls.
@@ -130,25 +140,6 @@ Each line is a command the model can give, or something the body does by itself.
 **Safety nets**
 - Code the model writes runs in a sandbox with limits on memory and time. A program that gets nowhere is stopped.
 - A walk that gets nowhere ends and says so.
-- New in 4.9, `cut_net`: a reflex waits at most half a second for the action it cut.
-- New in 4.9, `dig_net`: in the Nether no dig under its own feet when lava or magma is below.
-
-### New in 4.9, against 4.8.1
-
-**Not yet proven.** No run with 4.9 has killed the dragon so far. Its parts passed unit tests only. The record is 4.8.1's.
-
-Each part has a key in the settings file and can be turned `"off"` alone:
-
-| Key | What it does |
-|---|---|
-| `cut_net` | A reflex no longer waits long for an action that does not let go. |
-| `dig_net` | In the Nether: no dig under its own feet into lava or magma. |
-| `diamond_pick_first` | The first three diamonds make a pickaxe, never a sword. |
-| `arrows_early` | Before the first way down it takes gravel it sees for flint, and makes arrows and the bow of what is there. Two minutes at most. |
-| `fortress_tour` | A walk through the fortress when no spawner is in sight. |
-| `snowballs` | Snowballs are kept for the crystals. The bot's own code does not throw them yet. |
-
-The run clock of 4.9 also names 1:55:28 as the time to beat. In 4.8.1 it named 2:42:58.
 
 ## Quick start
 
@@ -178,16 +169,14 @@ server-port=25565
 Then, with the server up:
 
 ```
-node run.js 4.9
+node run.js
 ```
 
-The bot joins as `Opus` and starts by itself.
-
-For the setup of the record run, check out the tag first: `git checkout v4.8.1`, `npm ci`, `node run.js 4.8.1`. On `main` that command runs the record's profile with 4.9's code.
+That starts 4.8.1 with the setup of the record run. The bot joins as `Opus` and starts by itself.
 
 **Before every new try:** delete the folder `bots/Opus` and make a new world. Otherwise the bot starts with the memory of the last try.
 
-What we tested of this path, on 30 December 2026: a fresh clone, `npm ci`, a vanilla 1.21.6 server on 127.0.0.1 set up as above, and `node run.js 4.9`. A small local program stood in for the model, so no key was used. The bot joined, asked the model, ran `!getReadyForNether` and worked for two and a half minutes without an error. Not tested from this repo: a whole run with a real key. Our own runs used our own launcher. If a step fails, please open an issue.
+What we tested of this path, on 30 December 2026: a fresh clone, `npm ci`, a vanilla 1.21.6 server on 127.0.0.1 set up as above, and the same launcher with the code of 4.9. A small local program stood in for the model, so no key was used. The bot joined, asked the model, ran `!getReadyForNether` and worked for two and a half minutes without an error. Not tested from this repo: the same with the code of 4.8.1, and a whole run with a real key. Our own runs used our own launcher. If a step fails, please open an issue.
 
 ### What a run costs
 
@@ -197,10 +186,10 @@ The record run made 99 model calls: about 2.2 million input tokens and 49,000 ou
 
 The run files are in `runs/`:
 
-- `runs/run-4.9.json`, `runs/run-4.8.1.json`: the profile. Model, goal text and prompts.
-- `runs/run-4.9.settings.json`, `runs/run-4.8.1.settings.json`: the settings, given to the bot as `SETTINGS_JSON`.
+- `runs/run-4.8.1.json`: the profile. Model, goal text and prompts.
+- `runs/run-4.8.1.settings.json`: the settings, given to the bot as `SETTINGS_JSON`.
 
-They are the files of our own runs. Two things were taken out: the address of a local model endpoint, and a marker that only our own launcher read. The goal text is the same.
+They are the files of the record run. Two things were taken out: the address of a local model endpoint, and a marker that only our own launcher read. The goal text is the same.
 
 | Setting | Value | Why |
 |---|---|---|
@@ -230,14 +219,11 @@ Also say: game version, difficulty, how the world was chosen, which try it was, 
 npm test
 ```
 
-runs the unit tests in `tests/unit` (95 files in 4.9). They need no server and no key.
+runs the unit tests in `tests/unit` (87 files in 4.8.1). They need no server and no key.
 
-Last checked on 30 December 2026, from a fresh clone with `npm ci`, Node 24.14 on Windows 11:
+Last checked on 30 December 2026, from a fresh clone of this branch with `npm ci`, Node 24.14 on Windows 11: 1332 of 1334 tests passed, 2 were skipped, none failed.
 
-- 4.9 (95 files, 1377 tests): 1375 passed, 2 skipped, none failed.
-- 4.8.1 (87 files, 1334 tests): 1329 passed, 2 skipped, 3 failed, in `tempo.test.js` and `after_dragon.test.js`. A server and a bot were running next to it at that moment. Both files passed when run again alone.
-
-Some tests measure time and are not steady. The clearest one is "the body works on while it is asked" in `checks.test.js`: run alone on a quiet machine it still failed 2 of 5 times on 4.9 and 3 of 5 times on 4.8.1. As far as we can see the test races its own last check against the end of its job. It says nothing about the bot.
+Some tests measure time and are not steady. The clearest one is "the body works on while it is asked" in `checks.test.js`: run alone on a quiet machine it failed 3 of 5 times, and it passed in the full run above. As far as we can see the test races its own last check against the end of its job. It says nothing about the bot. Two more, in `tempo.test.js` and `after_dragon.test.js`, failed once when other work ran beside them and passed alone.
 
 `npm ci` prints one warning: the patch for `minecraft-data` was written for 3.97.0 and the lockfile holds 3.120.0, as our own runs did. The patch applies without error.
 
@@ -245,11 +231,10 @@ Some tests measure time and are not steady. The clearest one is "the body works 
 
 ## Known problems
 
-- 4.9 has not finished a run yet.
 - The start is slow: the iron pickaxe came at 27:50 in the record run.
 - `!enterEndPortal` twice saw no exit portal after the dragon's death in the record run. The model's own code walked in.
 - The search for the portal room can dig into the stronghold's lava.
-- With no arrows the crystals are a problem. Snowballs work, but only the model's own code throws them.
+- With too few arrows the crystals are a problem. The record run was short of them.
 - The bot can walk into the End without food.
 - The path search knows of unseen blocks, so "honest" sight is not honest movement.
 - A player named `Camera` is ignored by the bot. It was our spectator.
@@ -273,6 +258,6 @@ MIT, see [LICENSE](LICENSE). The history of this repo holds Mindcraft's own comm
 - **[Mindcraft](https://github.com/mindcraft-bots/mindcraft)** by Kolby Nottingham, Max Robinson, Isadora White and its contributors. DragonRunner is built on it. Its own README, with its paper to cite, is kept as [docs/MINDCRAFT.md](docs/MINDCRAFT.md).
 - **Emergent Garden**, whose Mindcraft videos started this.
 - **[Mineflayer](https://github.com/PrismarineJS/mineflayer)** and **[mineflayer-pathfinder](https://github.com/PrismarineJS/mineflayer-pathfinder)** by PrismarineJS. We patch the pathfinder, see `patches/`.
-- **[Voxelborne](https://github.com/mentifaber29/voxelborne)** by mentifaber29, for the time to beat and for the rule of the fortress walk. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **[Voxelborne](https://github.com/mentifaber29/voxelborne)** by mentifaber29, for the time to beat. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.

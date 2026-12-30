@@ -1,6 +1,5 @@
 import * as skills from '../library/skills.js';
 import { setSpawnNearPortal, endReadiness } from '../library/end_spawn.js';
-import { snowballsOn, CRYSTAL_SNOWBALLS } from '../library/snowballs.js';
 
 const SWORD_BLOWS = 100; // the dragon takes about 35 with an iron sword, and there are endermen, and blows that miss
 /** What to say of the sword before the End: nothing when one of iron or better has enough blows left. It holds nobody back. */
@@ -48,7 +47,7 @@ export const endActions = (runAsAction) => [
     },
     {
         name: '!destroyCrystals',
-        description: 'In the End: destroy the ten crystals that heal the dragon, with the bow from the ground, also the ones in cages: an arrow from above goes through the bars of the roof. So never climb a pillar and never open a cage. Goes round the island and says of all ten which are gone, which stand and which were not seen. Needs a bow and 28 arrows (about 20 are used), a few blocks to close in with, and a water bucket, which breaks the fall when the dragon throws you up. Give it again to go on.' + (snowballsOn() ? ' ' + CRYSTAL_SNOWBALLS : ''),
+        description: 'In the End: destroy the ten crystals that heal the dragon, with the bow from the ground, also the ones in cages: an arrow from above goes through the bars of the roof. So never climb a pillar and never open a cage. Goes round the island and says of all ten which are gone, which stand and which were not seen. Needs a bow and 28 arrows (about 20 are used), a few blocks to close in with, and a water bucket, which breaks the fall when the dragon throws you up. Give it again to go on.',
         perform: runAsAction(async (agent) => { return await skills.destroyCrystals(agent.bot); })
     },
     {

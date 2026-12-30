@@ -26,31 +26,29 @@ function makeAgent() {
 const has = (agent, items) => { agent.bot.inventory.slots = Object.entries(items).map(([name, count]) => ({ name, count })); };
 const at = (minutes, ...keys) => ({ ms: minutes * MIN, had: {}, reached: Object.fromEntries(keys.map(key => [key, 1])) });
 
-test('the times are in the order of the game, and each is due before the record run had it', () => {
+test('the times are in the order of the game and leave a reserve to the record', () => {
     for (let i = 1; i < GOALS.length; i++) assert.ok(GOALS[i].by > GOALS[i - 1].by);
-    for (const goal of GOALS) assert.ok(goal.by * 60 < goal.record, goal.key);
-    for (let i = 1; i < GOALS.length; i++) assert.ok(GOALS[i].record > GOALS[i - 1].record);
-    assert.equal(GOALS.at(-1).record * 1000, RECORD_MS);
-    assert.equal(clockText(RECORD_MS), '1:55:28');
+    assert.ok(GOALS.at(-1).by * MIN < RECORD_MS - 30 * MIN);
+    assert.equal(clockText(RECORD_MS), '2:42:58');
     assert.equal(clockText(34 * MIN + 10999), '34:10');
     assert.equal(clockText(78 * MIN), '1:18:00');
 });
 
 test('the line says how late it is, what is to beat and what is due next', () => {
     assert.equal(clockLine(at(34.5, 'iron', 'kit', 'nether')),
-        'Run clock 34:30. Our own record, to beat: 1:55:28 (dragon dead). Next goal: 7 blaze rods by 47:00, 12:30 left. The record run had that at 49:10.');
-    assert.match(clockLine(at(0)), /Next goal: an iron pickaxe by 7:00, 7:00 left\. The record run had that at 27:50\.$/);
-    assert.match(clockLine(at(20, 'iron', 'kit')), /into the Nether by 25:00 \(40:00 at the very latest\), 5:00 left\. The record run had that at 34:45\.$/);
+        'Run clock 34:30. World record for an AI, to beat: 2:42:58 (dragon dead). Next goal: 7 blaze rods by 52:00, 17:30 left.');
+    assert.match(clockLine(at(0)), /Next goal: an iron pickaxe by 7:00, 7:00 left\.$/);
+    assert.match(clockLine(at(20, 'iron', 'kit')), /into the Nether by 25:00 \(40:00 at the very latest\), 5:00 left\.$/);
 });
 
 test('late: it says by how much, and what is never left out', () => {
     const line = clockLine(at(58.5, 'iron', 'kit', 'nether'));
-    assert.match(line, /Next goal: 7 blaze rods, due at 47:00\. You are 11:30 late\. The record run had that at 49:10\. Leave out what the next step does not need/);
+    assert.match(line, /Next goal: 7 blaze rods, due at 52:00\. You are 6:30 late: leave out what the next step does not need/);
     assert.match(line, /never health, shield, food or blocks/);
     assert.match(clockLine(at(28, 'iron', 'kit')), /due at 25:00 \(40:00 at the very latest\)\. You are 3:00 late/);
     assert.deepEqual(GOALS.slice(0, 3).map(goal => [goal.by, goal.latest]), [[7, undefined], [15, undefined], [25, 40]]);
     assert.doesNotMatch(clockLine(at(45, 'iron', 'kit')), /very latest/, 'that has passed too');
-    assert.match(clockLine(at(170, 'iron', 'kit', 'nether')), /1:55:28 \(dragon dead\), which has passed/);
+    assert.match(clockLine(at(170, 'iron', 'kit', 'nether')), /2:42:58 \(dragon dead\), which has passed/);
 });
 
 test('each step is known by what it has or had', () => {
@@ -141,7 +139,7 @@ test('a death takes the things and not the steps', (t) => {
     t.mock.timers.tick(MIN);
     assert.match(agent.bank.clockLine(), /14 ender pearls/);
     agent.bot.emit('messagestr', `${NAME} has made the advancement [The End?]`);
-    assert.match(agent.bank.clockLine(), /the dragon dead by 1:50:00/);
+    assert.match(agent.bank.clockLine(), /the dragon dead by 2:00:00/);
     agent.bot.emit('end');
 });
 

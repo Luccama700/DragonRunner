@@ -5,23 +5,22 @@
 const MIN = 60000;
 
 /** The fastest run of an AI that is known, on a world it did not know: from the first spawn to the dead dragon. */
-export const RECORD_MS = (1 * 60 + 55) * MIN + 28000; // our own, 29 Dec 2026 (Opus 5.6, 4.8.1). Before it: 2:42:58, Voxelborne
+export const RECORD_MS = (2 * 60 + 42) * MIN + 58000;
 
 /**
- * What is due by when, in the order it is done. Each is due before the record run had it.
+ * What is due by when, in the order it is done. They leave a reserve to the record, for a death or a long search.
  * (r4, 27 Dec) The Nether by minute 30 at the latest, not 40, and what comes before it in proportion: they were 8, 17 and 30. The best starts so far
  * had the iron pickaxe at 7.6, the buckets at 12.6, water at 18.9 and the Nether at 25.9 minutes.
- * record: when the record run was there, by this same clock (facts.json of that run), in seconds. Every goal is due before that.
  */
 export const GOALS = [
-    { key: 'iron', what: 'an iron pickaxe', by: 7, record: 1670 },
-    { key: 'kit', what: 'two buckets, flint and steel and water', by: 15, record: 1678 },
-    { key: 'nether', what: 'through the lit portal into the Nether', by: 25, latest: 40, record: 2085 },
-    { key: 'rods', what: '7 blaze rods', by: 47, record: 2950 },
-    { key: 'pearls', what: '14 ender pearls', by: 69, record: 4302 },
-    { key: 'stronghold', what: 'into the stronghold', by: 95, record: 6014 },
-    { key: 'end', what: 'into the End', by: 102, record: 6489 },
-    { key: 'dragon', what: 'the dragon dead', by: 110, record: 6928 },
+    { key: 'iron', what: 'an iron pickaxe', by: 7 },
+    { key: 'kit', what: 'two buckets, flint and steel and water', by: 15 },
+    { key: 'nether', what: 'through the lit portal into the Nether', by: 25, latest: 40 },
+    { key: 'rods', what: '7 blaze rods', by: 52 },
+    { key: 'pearls', what: '14 ender pearls', by: 78 },
+    { key: 'stronghold', what: 'into the stronghold', by: 100 },
+    { key: 'end', what: 'into the End', by: 110 },
+    { key: 'dragon', what: 'the dragon dead', by: 120 },
 ];
 // who has done one of these has done with all that comes before it: no going back for a rod from the stronghold
 const GATES = ['nether', 'stronghold', 'end', 'dragon'];
@@ -88,11 +87,10 @@ export function seen(clock, { items, dimension, enough = {}, frames = false }) {
 /** The clock in words, for the model: how late it is, what is to beat, and what is due next. */
 export function clockLine({ ms, reached }) {
     const dead = reached.dragon;
-    if (dead !== undefined) return `Run clock ${clockText(ms)}. The dragon was dead at ${clockText(dead)}, the record was ${clockText(RECORD_MS)}.`;
+    if (dead !== undefined) return `Run clock ${clockText(ms)}. The dragon was dead at ${clockText(dead)}, the record for an AI was ${clockText(RECORD_MS)}.`;
     const next = GOALS.find(goal => reached[goal.key] === undefined), left = next.by * MIN - ms;
-    const record = `Run clock ${clockText(ms)}. Our own record, to beat: ${clockText(RECORD_MS)} (dragon dead)${ms > RECORD_MS ? ', which has passed: now every minute less counts' : ''}.`;
-    const then = ` The record run had that at ${clockText(next.record * 1000)}.`;
+    const record = `Run clock ${clockText(ms)}. World record for an AI, to beat: ${clockText(RECORD_MS)} (dragon dead)${ms > RECORD_MS ? ', which has passed: now every minute less counts' : ''}.`;
     const latest = next.latest && ms < next.latest * MIN ? ` (${clockText(next.latest * MIN)} at the very latest)` : '';
-    if (left >= 0) return `${record} Next goal: ${next.what} by ${clockText(next.by * MIN)}${latest}, ${clockText(left)} left.${then}`;
-    return `${record} Next goal: ${next.what}, due at ${clockText(next.by * MIN)}${latest}. You are ${clockText(-left)} late.${then} Leave out what the next step does not need, but never health, shield, food or blocks.`;
+    if (left >= 0) return `${record} Next goal: ${next.what} by ${clockText(next.by * MIN)}${latest}, ${clockText(left)} left.`;
+    return `${record} Next goal: ${next.what}, due at ${clockText(next.by * MIN)}${latest}. You are ${clockText(-left)} late: leave out what the next step does not need, but never health, shield, food or blocks.`;
 }

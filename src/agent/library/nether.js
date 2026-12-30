@@ -10,8 +10,6 @@ import * as world from './world.js';
 import { portalInSight } from '../portals.js';
 import * as sight from './sight.js';
 import { findSeenBlocks, isHonest } from './sight.js';
-import { tourFortress, isFloorName, insideCell, SEEN_FAR, END_FAR, END_MS } from './fortress_tour.js'; // (v5) fortress_tour, tour_ends
-import { longWay, trailOf, LONG_MS } from './long_way.js'; // (v5) tour_ends: the walk in legs
 import { declareWait, lyingInWait } from './progress.js';
 import { log, goToGoal, goToPosition, moveAway, bestWeapon, isSheltered, craftRecipe, collectBlock, bridgeFoe, standOffBridge } from './skills.js';
 import { freshPickaxe, pickaxesShort, pickStoneHeld, pickUses, USES_LOW } from './digging.js';
@@ -104,28 +102,6 @@ async function within(ms, run) {
 }
 
 const GIVE_UP_MS = 3000;
-// ---- (v5, B8) a walk of ours ends at once when it is cut ----
-// One died to wither skeletons while "waiting for code to finish executing" was said 18 times: the tour of the fortress had been cut by a
-// reflex, and went on for five seconds more (a cell closed for 3 s and a sleep of 2 s that asked nobody; the walks took the goal away and
-// then waited up to 3 s for the pathfinder to say it was over). Now what is cut stops the pathfinder and the digging and returns.
-/** Stops the walk and the dig that are going on, now. */
-function cutNow(bot) {
-    try { bot.pathfinder?.setGoal(null); } catch (err) { /* no walk */ }
-    try { bot.pathfinder?.stop?.(); } catch (err) { /* no walk */ }
-    try { bot.stopDigging?.(); } catch (err) { /* no dig */ }
-    try { bot.clearControlStates?.(); } catch (err) { /* nothing held */ }
-}
-/** What `run` gives, or 'cut' as soon as the bot is interrupted: asked every 50 ms, and the walk and dig are stopped then. `run` is not waited for. */
-export function untilCut(bot, run) {
-    const going = Promise.resolve(run).catch(() => undefined);
-    if (bot.interrupt_code) { cutNow(bot); return Promise.resolve('cut'); }
-    return new Promise(resolve => {
-        const watch = setInterval(() => { if (bot.interrupt_code) { clearInterval(watch); cutNow(bot); resolve('cut'); } }, 50);
-        going.then(value => { clearInterval(watch); resolve(value); });
-    });
-}
-/** A sleep that ends when the bot is interrupted. */
-async function napUnlessCut(bot, ms) { for (const until = Date.now() + ms; Date.now() < until && !bot.interrupt_code;) await sleep(Math.min(50, Math.max(1, until - Date.now()))); }
 /** Walks to a goal for no longer than ms, and does not return before the walk has ended (or 3 s after it was called off): a walk left alone goes on. */
 async function walk(bot, goal, ms) {
     const end = Date.now() + ms;
@@ -1712,35 +1688,16 @@ export async function undermineBlazes(bot, rods=1, seconds=300) {
         const worn = pickaxesShort(bot, few);
         if (worn) { log(bot, `Not going for blazes yet: ${worn}.${bot.pick_why ? ` Why none was made: ${bot.pick_why}.` : ''}${mendFor('pickaxe')}${sameTwice(bot, 'pickaxes worn')}`); return false; }
     }
-    // (v5, mend 16) a blaze seen with no spawner in sight is no reason to shut in and wait: in a fortress the tour goes on to the spawner. One
-    // found its fortress, met single blazes, shut itself in for each and had no spawner 8 minutes later
-    const touring = (settings.fortress_tour ?? 'on') === 'on';
-    if (!fortressSpawner(bot) && (!mobs(bot, ['blaze'], 32).length || (touring && inFortress(bot)))) {
+    if (!fortressSpawner(bot) && !mobs(bot, ['blaze'], 32).length) {
         const far = fortressSpawner(bot, 128);
         if (far) {
             log(bot, `The spawner is at ${at(far)}, ${Math.round(far.distanceTo(bot.entity.position))} blocks off: walk to about 40 blocks from it, then call this again, it walks the rest itself.`);
             return false;
         }
-        // (v5, item 24) in a fortress the job tours it from inside, on foot, until a spawner is in sight (fortress_tour.js). It closes no cell on
-        // that way but to heal, and ends when a blaze is near: from there the job goes on as it does with blazes about. fortress_tour "off":
-        // the line of 4.8, which sends the model along the fortress
-        if (!touring || !inFortress(bot)) {
-            // (r4, 29 Dec: the search walk of the fortress is switched off for the runs of 4.5: on c5d3f3a it shut itself in 46 blocks short of the spawner
-            // and did that for ever. walkFortress stays for the next try; this is the line of 1affd40 again)
-            log(bot, 'No blaze within 32 blocks and no spawner in sight: go along the fortress until one is, then call it again.');
-            return false;
-        }
-        const tour_began = Date.now(), toured = await tourFortress(bot, Math.min(end, Date.now() + SPAWNER_SEARCH_S * 1000), tourIo(bot, end));
-        console.log(`FORTRESS TOUR: ${bot.username} ${toured.found ? `spawner in sight at ${at(toured.found)}` : `no spawner (${toured.why})`}, ${toured.legs} legs, ${toured.ends ?? 0} of them to an end not walked, ${((Date.now() - tour_began) / 1000).toFixed(0)} s, ${toured.walked} places walked, at ${at(bot.entity.position)}`);
-        if (bot.interrupt_code) return false;
-        if (!toured.found) {
-            // (no cell to wait in: closed only for the model's next thought when a blaze is that near, and the next call tours on from here)
-            const blazes = mobs(bot, ['blaze'], 16).length;
-            if (blazes) await sealIn(bot, 3000);
-            log(bot, `Toured the fortress for ${((Date.now() - tour_began) / 1000).toFixed(0)} s, ${toured.legs} legs, and no spawner came in sight (${toured.why}): now at ${at(bot.entity.position)}, ${toured.walked} places of it walked${blazes ? `, ${blazes} blazes within 16 blocks, ${isSheltered(bot) ? 'sealed in' : 'NOT sealed in'}` : ''}. ${/every floor/.test(toured.why) ? 'Nothing seen is left to walk here: go to another part of the fortress (nether job "find_fortress" names what is in sight), then this again.' : 'Call it again: the tour goes on from here. Blazes on the way are no reason to wait for them: the spawner is where they come from.'}`);
-            return false;
-        }
-        log(bot, `Toured the fortress: a spawner is in sight at ${at(toured.found)}, after ${toured.legs} legs.`);
+        // (r4, 29 Dec: the search walk of the fortress is switched off for the runs of 4.5: on c5d3f3a it shut itself in 46 blocks short of the spawner
+        // and did that for ever. walkFortress stays for the next try; this is the line of 1affd40 again)
+        log(bot, 'No blaze within 32 blocks and no spawner in sight: go along the fortress until one is, then call it again.');
+        return false;
     }
     if (armourPoints(bot) < 11) log(bot, THIN);
     // (r4, 29 Dec) a spawner that is known and not at hand is walked to first, in the open: the cell is made at it. Before, the job shut itself in
@@ -2294,41 +2251,12 @@ function fortressIo(bot, end) {
         walk: async (to, { blaze_stop = BLAZE_STOP, near = 2, until = null } = {}) => {
             const was = bot.health;
             let cut = null;
-            // (v5, B8) no leg is begun when it is cut already, and one that is cut ends at once
-            if (bot.interrupt_code) return null;
-            const watch = setInterval(() => { cut ??= legCut({ was, health: bot.health, burning: burning(bot), blaze_off: blazeOff(), blaze_stop }); if (cut || until?.() || bot.interrupt_code) bot.pathfinder.setGoal(null); }, 250);
-            try { await untilCut(bot, within(20000, async () => { bot.pathfinder.setMovements(moves()); await bot.pathfinder.goto(new pf.goals.GoalNear(to.x, to.y, to.z, near)); })); } finally { clearInterval(watch); }
+            const watch = setInterval(() => { cut ??= legCut({ was, health: bot.health, burning: burning(bot), blaze_off: blazeOff(), blaze_stop }); if (cut || until?.()) bot.pathfinder.setGoal(null); }, 250);
+            try { await within(20000, async () => { bot.pathfinder.setMovements(moves()); await bot.pathfinder.goto(new pf.goals.GoalNear(to.x, to.y, to.z, near)); }).catch(() => {}); } finally { clearInterval(watch); }
             bot.pathfinder.setGoal(null);
             if (cut) trace(bot, `spawner search: leg to ${at(to)} cut, ${cut}`);
             return cut;
         },
-    };
-}
-/** (v5) Whether the bot is in a fortress: 12 bricks or more seen within 24 blocks. (v481plus: own_bricks is not in this build, so bricks it laid count too) */
-function inFortress(bot) {
-    const ids = ['nether_bricks', 'nether_brick_fence'].map(name => bot.registry.blocksByName[name]?.id).filter(id => id !== undefined);
-    return findSeenBlocks(bot, { matching: ids, maxDistance: 24, count: 12 }).length >= 12;
-}
-/** (v5, item 24) What the tour of a fortress does in the world: the walk of fortressIo, on floors that were seen and are inside it. */
-function tourIo(bot, end) {
-    const io = fortressIo(bot, end), ids = Object.values(bot.registry.blocksByName).filter(b => isFloorName(b.name)).map(b => b.id);
-    // (honest: a cell that was never seen is neither floor, wall nor roof)
-    const known = (p) => (sight.isKnown(bot, p) ? bot.blockAt(p, false) : null), free = (p) => known(p)?.boundingBox === 'empty';
-    return {
-        ...io, stopped: () => !!bot.interrupt_code, open: () => untilCut(bot, openUp(bot)),
-        // (v5, B8) none of these outlasts a cut: the cell, the sleep and the healing end with it
-        sleep: (ms) => napUnlessCut(bot, ms), seal: () => untilCut(bot, sealIn(bot, 3000)),
-        heal: async () => { if (await untilCut(bot, sealIn(bot, 3000)) === 'cut') return false; await napUnlessCut(bot, 2000); if (bot.interrupt_code) return false; const healed = await untilCut(bot, recover(bot, 16, Math.min(end, Date.now() + 20000))); return healed === true; },
-        bricks: () => untilCut(bot, brickFromWall(bot)),
-        // (inside ones; `any`: also the roofs and rims, for one that stands on the outer wall with nothing inside in sight)
-        floors: (any = false, far_too = false) => findSeenBlocks(bot, { matching: ids, maxDistance: far_too ? END_FAR : SEEN_FAR, count: far_too ? 6000 : 3000 }).filter(c => free(c.offset(0, 1, 0)) && free(c.offset(0, 2, 0))).map(c => c.offset(0, 1, 0)).filter(c => any || insideCell(known, c)),
-        // (the leg ends when a spawner comes in sight, and marks where it passes. No blaze ends it, however near: mend 16)
-        walk: (to, mark) => io.walk(to, { blaze_stop: -1, near: 1, until: () => { mark(); return !!fortressSpawner(bot); } }),
-        // (v5, key tour_ends) to an end of the fortress that was seen and not walked: in legs, on foot first, bridged and dug where there is no
-        // way on foot. tour_ends "off": a tour ends when every floor near was walked, as it did
-        ...((settings.tour_ends ?? 'on') !== 'off' ? { far: (to, mark) => bot.interrupt_code ? null : goLongWay(bot, to, { near: 3, ms: Math.min(END_MS, Math.max(1000, end - Date.now())), until: () => { mark(); return !!fortressSpawner(bot); } }) } : {}),
-        // a foe within the sword's reach is struck in passing: no stop for it
-        strike: async () => { const foe = bot.interrupt_code ? null : inReach(bot); if (foe) await strike(bot, foe); },
     };
 }
 /**
@@ -3324,56 +3252,6 @@ function footMoves(bot) {
     return mv;
 }
 
-/**
- * (v5, key long_way) To a far place in legs of about 56 blocks, along the points the bot walked before where they lead there (long_way.js).
- * (v481plus) Here only for tour_ends: no trail is recorded in this build, so each leg goes straight toward the place.
- * Each leg is a leg of a search: on foot, by a detour to each side, and dug through for a short way only where none of those got on.
- * It ends there, when no leg gets on, or after 4 minutes, and its answer says which.
- * @param {object} [o] - near: blocks from the place that count as there; until: what else ends it (the place in sight); ms: its clock.
- * @returns {Promise<{there: boolean, why: string, legs: number, left: number, by_trail: number, ms: number}>}
- */
-async function goLongWay(bot, to, { near = 24, until = null, ms = LONG_MS } = {}) {
-    // (under 10 health it ends, as a search does: this walk carries the rods and the pearls)
-    const end = Date.now() + ms, stop = () => (bot.interrupt_code ? 'interrupted' : until?.() ? 'in sight' : bot.health < 10 ? `health ${Math.floor(bot.health)}: heal first` : '');
-    const walk = async (start, most_ms, more = () => false) => {
-        let over = false;
-        const went = start().catch(() => {}).finally(() => { over = true; });
-        const leg_end = Math.min(end, Date.now() + most_ms);
-        while (!over && Date.now() < leg_end && !stop() && !more()) await sleep(50);
-        // (v5, B8) cut: the walk and the dig are stopped, and nothing is waited for
-        if (bot.interrupt_code) { cutNow(bot); return; }
-        for (const give_up = Date.now() + GIVE_UP_MS; !over && Date.now() < give_up && !bot.interrupt_code;) { bot.pathfinder.setGoal(null); await sleep(100); }
-        if (bot.interrupt_code) { cutNow(bot); return; }
-        if (over) await went;
-    };
-    const goalOf = (goal) => (goal.y === null || goal.y === undefined ? new pf.goals.GoalNearXZ(goal.x, goal.z, 4) : new pf.goals.GoalNear(goal.x, goal.y, goal.z, 3));
-    const io = {
-        me: () => bot.entity.position.clone(), now: () => Date.now(), stop, trail: () => trailOf(bot),
-        leg: async (goal) => {
-            if (bot.interrupt_code) return;
-            await woodForWay(bot);
-            if (bot.interrupt_code) return;
-            await searchLeg(goal, {
-                me: () => bot.entity.position.clone(), stop: () => !!stop(), say: (text) => log(bot, text),
-                foot: (g) => { const was = bot.health; return walk(async () => { bot.pathfinder.setMovements(footMoves(bot)); await bot.pathfinder.goto(g === goal ? goalOf(goal) : new pf.goals.GoalNearXZ(g.x, g.z, 4)); }, LONG_FOOT_MS, () => !!legCut({ was, health: bot.health })); },
-                dig: async (g, most) => {
-                    let dug = 0;
-                    const had = fillerCount(bot), count_dug = () => { dug++; };
-                    bot.on('diggingCompleted', count_dug);
-                    bot.keep_off_lava = true;
-                    try { await walk(() => goToGoal(bot, new pf.goals.GoalNearXZ(g.x, g.z, 6)), DUG_MS, () => dug >= most); } finally { bot.keep_off_lava = false; bot.removeListener('diggingCompleted', count_dug); }
-                    return { dug, laid: Math.max(0, had - fillerCount(bot)) };
-                },
-            });
-            if (alight(bot) && !bot.interrupt_code) await sitOutFire(bot);
-        },
-    };
-    const over = await longWay(to, io, { near, ms });
-    console.log(`LONG WAY: ${bot.username} to ${at(to)} ${over.there ? 'there' : `not there (${over.why})`}, ${over.legs} legs, ${over.by_trail} along the trail, ${(over.ms / 1000).toFixed(0)} s, ${over.left} blocks left, at ${at(bot.entity.position)}`);
-    return over;
-}
-const LONG_FOOT_MS = 25000;
-
 export async function findInNether(bot, what='fortress', seconds=240) {
     /**
      * Look for a place in the Nether: walks on to where nothing has been seen yet, and stops when it is in sight. Remembers what it has seen, so calling it again goes on with the search. There is a fortress or a bastion in every 432 by 432 blocks, a fortress in 2 of 5. Wear gold armour, carry food and 30 blocks or more.
@@ -3485,11 +3363,8 @@ async function lookInNether(bot, what, seconds) {
                 noteAll();
                 for (let i = 0; i < 10 && !over && !bot.interrupt_code; i++) await sleep(100);
             }
-            // (v5, B8) cut: the walk and the dig are stopped, and nothing is waited for
-            if (bot.interrupt_code) { cutNow(bot); return; }
             // a walk tries again by itself until its goal is taken away
-            for (const until = Date.now() + GIVE_UP_MS; !over && Date.now() < until && !bot.interrupt_code;) { bot.pathfinder.setGoal(null); await sleep(100); }
-            if (bot.interrupt_code) { cutNow(bot); return; }
+            for (const until = Date.now() + GIVE_UP_MS; !over && Date.now() < until;) { bot.pathfinder.setGoal(null); await sleep(100); }
             if (over) await walk;
         };
         // (r4, 29 Dec) on foot first, straight and by two detours, and nothing is dug or laid on those; only where none of them got on, the

@@ -11,7 +11,6 @@ import { plugin as collectblock } from 'mineflayer-collectblock';
 import { plugin as autoEat } from 'mineflayer-auto-eat';
 import { startTickPhase } from './tick.js';
 import { startSight } from '../agent/library/sight.js';
-import { installDigNet } from '../agent/library/dig_net.js'; // (key dig_net, off here) no dig of the block under the feet over lava or magma, in the Nether
 import { leavesForWays } from '../agent/library/leaf_rule.js';
 let mc_version = settings.minecraft_version;
 let mcdata = null;
@@ -139,7 +138,6 @@ export function initBot(username) {
     // what acts after the pathfinder and the other plugins have had their turn in a tick
     startTickPhase(bot, 'late');
     startSight(bot);
-    installDigNet(bot);
     leavesForWays(bot); // (r4) leaves carried go into bridges and pillars first, see leaf_rule.js
 
     // Minecraft sizes the player with floats, 0.6F wide and 1.8F tall, so the server's hitbox is a hair bigger than

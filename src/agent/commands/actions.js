@@ -7,8 +7,6 @@ import { serverProxy } from '../mindserver_proxy.js';
 import { endActions } from './end.js';
 import { startActions } from './start.js'; // (r4)
 import { resolveTarget, findTarget, knowsOfAny, CHEST, FURNACE, BED, ATTACKED, VILLAGER, USED_ON, DESTINATION, LOOKED_AT, FOLLOWED } from './target.js';
-import { pickFirst } from '../library/pick_first.js';
-import { keepSnowballs } from '../library/snowballs.js';
 
 const LONGEST_STAY = 600;
 /** How long a stay is to be. With a goal on nobody comes to end one for ever, and the model is not asked again until it is over. */
@@ -302,10 +300,7 @@ export const actionsList = [
             'items': { type: 'ItemCounts', description: 'The items to discard and how many of each, like {"dirt": 64, "rotten_flesh": 3}.' }
         },
         perform: runAsAction(async (agent, items) => {
-            const kept = keepSnowballs(agent.bot, items); // (4.9) snowballs stay for the crystals
-            if (kept.said) skills.log(agent.bot, kept.said);
-            if (!Object.keys(kept.items).length) return true;
-            return await skills.throwAway(agent.bot, kept.items);
+            return await skills.throwAway(agent.bot, items);
         })
     },
     {
@@ -377,10 +372,7 @@ export const actionsList = [
         perform: runAsAction(async (agent, recipe_name, num) => {
             // (r4) for these there is no way back to get more: a craft of their own that throws none on the ground
             const made = /^(ender_eye|blaze_powder)$/.test(recipe_name) ? await craftForEyes(agent.bot, recipe_name, num) : null;
-            if (made) return made;
-            const instead = pickFirst(agent.bot, recipe_name); // (4.9.1) the first diamonds make a pickaxe
-            if (instead) { skills.log(agent.bot, instead.why); return await skills.craftRecipe(agent.bot, instead.recipe, 1); }
-            return await skills.craftRecipe(agent.bot, recipe_name, num);
+            return made ?? await skills.craftRecipe(agent.bot, recipe_name, num);
         })
     },
     {
