@@ -10,7 +10,7 @@ It is a fork of [Mindcraft](https://github.com/mindcraft-bots/mindcraft).
 
 It is the fastest AI run we know of. It is not an official world record: nobody keeps one. The best run we knew before was [Voxelborne](https://github.com/mentifaber29/voxelborne) with 2:42:58. If you know a faster one, please open an issue.
 
-Video of the full run: <!-- TODO: YouTube link -->
+Video of the full run, first person: coming soon.
 
 ### The conditions
 
