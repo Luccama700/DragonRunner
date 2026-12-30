@@ -38,6 +38,39 @@ export function isNeutral(mob) {
     return mob.name !== 'piglin' || wearing_gold;
 }
 
+/**
+ * The calm neutral mobs that a full sword swing at a target would hit as well. The sweep takes everything within a
+ * block of the target's box and 3 blocks of the bot, walls or not, and one zombified piglin hit brings its group.
+ */
+export function sweepVictims(bot, target) {
+    const me = bot.entity?.position, at = target?.position;
+    if (!me || !at) return [];
+    const half = (target.width ?? 0.6) / 2, tall = target.height ?? 1.8;
+    return Object.values(bot.entities ?? {}).filter(e => {
+        if (!e?.position || e === target || e === bot.entity || !isNeutral(e) || isAngry(e)) return false;
+        const wide = half + 1.1 + (e.width ?? 0.6) / 2;
+        return Math.abs(e.position.x - at.x) < wide && Math.abs(e.position.z - at.z) < wide
+            && e.position.y < at.y + tall + 0.35 && e.position.y + (e.height ?? 1.8) > at.y - 0.35
+            && e.position.distanceTo(me) < 3.4;
+    });
+}
+
+/**
+ * Makes every swing of the bot leave calm neutral mobs out. A sword only sweeps from the ground: for the moment of the
+ * blow the server is told that the bot is in the air, and in the same tick where it really is. The blow has its full
+ * damage. (Tried first: another slot held for that moment. The server then counts it as a blow with that, 1 for 7.)
+ */
+export function guardSweep(bot) {
+    if (typeof bot.attack !== 'function' || bot._sweepingAttack) return;
+    bot._sweepingAttack = bot.attack.bind(bot);
+    bot.attack = (target, ...rest) => {
+        if (!bot.heldItem?.name?.endsWith('_sword') || !sweepVictims(bot, target).length) return bot._sweepingAttack(target, ...rest);
+        const say = (onGround) => bot._client.write('flying', { onGround, flags: { onGround, hasHorizontalCollision: undefined } });
+        say(false);
+        try { return bot._sweepingAttack(target, ...rest); } finally { say(!!bot.entity.onGround); }
+    };
+}
+
 /** Keeps track of which mobs have turned on the bot. Called once, right after initBot. */
 export function watchAggro(bot) {
     bot.on('entityHurt', (entity, source) => {
@@ -47,11 +80,14 @@ export function watchAggro(bot) {
         if (NEUTRAL.has(entity?.name) && (Number(entity.metadata?.[15] ?? 0) & 4) !== 0) noteAggro(entity, 15000);
     });
     bot.on('entityGone', (entity) => angry_until.delete(entity?.id));
+    bot.on('entityDead', (entity) => { if (entity) entity.died_at = Date.now(); }); // the server's word for it: gone is not dead
     const gold = setInterval(() => {
         const slots = bot.inventory?.slots;
         wearing_gold = !!slots && [5, 6, 7, 8].some(slot => slots[slot]?.name?.startsWith('golden_'));
     }, 2000);
     bot.once('end', () => clearInterval(gold));
+    if (bot.attack) guardSweep(bot);
+    else bot.once('inject_allowed', () => setTimeout(() => guardSweep(bot), 0));
 }
 
 /**
@@ -75,9 +111,14 @@ export function isBabyPiglin(mob) {
 export function isHostile(mob) {
     if (!mob || !mob.name) return false;
     if (isBabyPiglin(mob)) return false; // it does no harm, whatever was done to it
+    // the reflexes would walk at the dragon in the air or run from it over the edge. It has a skill of its own (fightDragon)
+    if (mob.name === 'ender_dragon') return false;
     // whatever has hurt the bot is an enemy, a wolf or a llama too. not a golem: that fight is not won
     const provoked = (angry_until.get(mob.id) ?? 0) > Date.now();
     if (provoked && mob.type !== 'player' && mob.name !== 'iron_golem') return true;
+    // the game data has these two the wrong way round: a hoglin goes for every player it sees, an allay for nobody
+    if (mob.name === 'hoglin') return true;
+    if (mob.name === 'allay') return false;
     if (!((mob.type === 'mob' || mob.type === 'hostile') && mob.name !== 'iron_golem' && mob.name !== 'snow_golem')) return false;
     // a neutral mob is one only once it has turned on the bot
     if (isNeutral(mob)) return isAngry(mob);

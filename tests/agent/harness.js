@@ -82,14 +82,14 @@ export async function startAgent(options) {
         name,
         model: { api: 'mock', params: { rules: options.rules ?? [] } },
         cooldown: 0,
-        modes: ALL_MODES_OFF,
+        modes: { ...ALL_MODES_OFF, ...options.modes },
     }, null, 4));
 
     const settings = {
         profiles: [profile_path],
         mindserver_port: port,
         render_bot_view: false,
-        bot_view_distance: 6, // what the test server's cap gave before it was raised for a player
+        bot_view_distance: options.view ?? 6, // what the test server's cap gave before it was raised for a player
         allow_vision: false,
         allow_insecure_coding: true,
         load_memory: false,
@@ -111,7 +111,7 @@ export async function startAgent(options) {
 
     const log_fd = openSync(log_path, 'w');
     const main = spawn(process.execPath, ['main.js'], {
-        cwd: repo_root,
+        cwd: options.root ?? repo_root, // another version of the code, to compare
         env: { ...process.env, SETTINGS_JSON: JSON.stringify(settings) },
         stdio: ['ignore', log_fd, log_fd],
     });

@@ -2,6 +2,8 @@ import { getBlockId, getItemId } from "../../utils/mcdata.js";
 import { actionsList } from './actions.js';
 import { queryList } from './queries.js';
 import { convertTarget, describeTargetType, TARGET_DOCS, TARGET_FIELDS } from './target.js';
+import settings from '../settings.js';
+import { sightRule } from '../library/sight.js';
 
 // Commands are kept by their name with a "!" in front, as players type them. The models write them without.
 //
@@ -10,6 +12,8 @@ import { convertTarget, describeTargetType, TARGET_DOCS, TARGET_FIELDS } from '.
 //     ```command
 //     {"name": "collectBlocks", "params": {"type": "oak_log", "num": 10}}
 //     ```
+//
+// Several commands go in the one block as a list, [{"name": ...}, {"name": ...}], and run in order (tempo.js).
 //
 // Nothing else in a response runs, so a model can talk about commands freely. Players can still type the old
 // form in chat, !collectBlocks("oak_log", 10), with the arguments in the order the params are defined in.
@@ -181,6 +185,11 @@ function convertArg(command, name, param, value) {
             const domain = param.domain;
             if (domain) {
                 const endpoints = domain[2] ?? '[)'; // By default the lower bound is included and the upper is not.
+                // a little too much of something that could have been left out is no reason to drop a whole list
+                if (param.optional && arg >= domain[1] && !checkInInterval(arg, domain[0], domain[1], endpoints)) {
+                    const most = endpoints[1] === ']' ? domain[1] : param.type === 'int' ? domain[1] - 1 : null;
+                    if (most !== null) return { value: most, note: `${name} can be ${most} at the most, so that was used` };
+                }
                 if (!checkInInterval(arg, domain[0], domain[1], endpoints))
                     return { error: `Param '${name}' of ${commandName} must be in ${endpoints[0]}${domain[0]}, ${domain[1]}${endpoints[1]}, but was given ${arg}.` };
             }
@@ -251,7 +260,7 @@ export function buildCommand(name, params = {}) {
         return { error: `${withoutBang(command.name)} has no param ${unknown.map(key => `'${key}'`).join(', ')}. ${describeParams(command)}` };
 
     const args = [];
-    const checked = {};
+    const checked = {}, notes = [];
     for (const [param_name, param] of defined) {
         // a target that can be left out may also be given as "nothing", which players type for no target
         const no_target = param.type === 'Target' && typeof params[param_name] === 'string' && /^(nothing|none|)$/i.test(params[param_name].trim());
@@ -267,19 +276,78 @@ export function buildCommand(name, params = {}) {
             return { error: converted.error };
         args.push(converted.value);
         checked[param_name] = converted.value;
+        if (converted.note) notes.push(converted.note);
     }
-    return { commandName: command.name, args, params: checked };
+    return { commandName: command.name, args, params: checked, ...(notes.length && { note: notes.join('; ') }) };
 }
 
 const FENCE = /```([^\n`]*)\n?([\s\S]*?)```/g;
 const COMMAND_LABEL = 'command';
+const MAX_STEPS = 8; // commands in one block
+
+/** One command as a model wrote it, checked: what buildCommand gives. */
+function readCommand(json) {
+    // other key names are common enough to accept
+    const name = json.name ?? json.command;
+    // only models write these blocks, and some commands are for the people running the bot
+    if (typeof name === 'string' && getCommand(name.trim())?.operatorOnly)
+        return { error: `${withoutBang(name.trim())} can only be used by a player, not by you.` };
+    const built = buildCommand(name, json.params ?? json.parameters ?? json.args ?? json.arguments);
+    return json.optional === true && !built.error ? { ...built, optional: true } : built;
+}
+
+/** A list of commands, checked as a whole before any of it runs: the first, with the others in `next`. */
+function readCommands(list) {
+    if (list.length > MAX_STEPS)
+        return { error: `The command block holds ${list.length} commands, and ${MAX_STEPS} is the most. None was run.` };
+    const steps = list.map(readCommand);
+    const bad = steps.findIndex(step => step.error);
+    if (bad >= 0)
+        return { error: list.length > 1 ? `Command ${bad + 1} of ${list.length}: ${steps[bad].error} None was run.` : steps[bad].error };
+    // what a program did has to be read before anything goes on: the list ends with it
+    const program = steps.findIndex(step => step.commandName === '!newAction');
+    if (program >= 0 && program < steps.length - 1) steps[program].dropped = steps.splice(program + 1);
+    return list.length > 1 ? { ...steps[0], next: steps.slice(1) } : steps[0];
+}
+
+/**
+ * The first command of a list that is still being written, checked, once that one is whole and more is to come.
+ * @param {string} text - the start of a model's response.
+ * @returns {null | {commandName: string, args: any[], params: Object, start: number} | {error: string}} start is
+ *     where the command block begins. null as long as there is none.
+ */
+export function firstOfList(text) {
+    const open = /```command[ \t]*\r?\n\s*\[\s*(?=\{)/.exec(text);
+    if (!open) return null;
+    const from = open.index + open[0].length;
+    let depth = 0, quoted = false;
+    for (let i = from; i < text.length; i++) {
+        const c = text[i];
+        if (quoted) {
+            if (c === '\\') i++;
+            else if (c === '"') quoted = false;
+        }
+        else if (c === '"') quoted = true;
+        else if (c === '{') depth++;
+        else if (c === '}' && --depth === 0) {
+            if (!/^\s*,/.test(text.substring(i + 1))) return null; // the only one, or not known yet
+            try {
+                return { ...readCommand(JSON.parse(text.substring(from, i + 1))), start: open.index };
+            } catch (err) {
+                return { error: err.message };
+            }
+        }
+    }
+    return null;
+}
 
 /**
  * Finds the command a model's response ends with: the last code block labeled "command". A block labeled
  * "json", or not labeled at all, also counts when its JSON names a command, since models fall back to those.
  * @param {string} message - a response from a model.
- * @returns {null | {start: number, end: number} & ({commandName: string, args: any[], params: Object} | {error: string})}
- *   null when there is no command. start and end are where the block is in the message.
+ * @returns {null | {start: number, end: number} & ({commandName: string, args: any[], params: Object, next?: Object[]} | {error: string})}
+ *   null when there is no command. start and end are where the block is in the message. For a block that holds a list
+ *   this is the first command of it, and the others are in next.
  */
 export function parseCommandBlock(message) {
     if (typeof message !== 'string' || !message.includes('```'))
@@ -300,21 +368,16 @@ export function parseCommandBlock(message) {
                 found = { ...position, error: `The command block is not valid JSON (${err.message}). Write it like this:\n` + commandBlock('collectBlocks', { type: 'oak_log', num: 10 }) };
             continue;
         }
-        if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+        const list = Array.isArray(json) ? json : [json];
+        if (list.length === 0 || list.some(item => item === null || typeof item !== 'object' || Array.isArray(item))) {
             if (labeled)
-                found = { ...position, error: 'The command block must hold one JSON object, with a "name" and "params".' };
+                found = { ...position, error: 'The command block must hold one JSON object, with a "name" and "params", or a list of such objects.' };
             continue;
         }
-        // other key names are common enough to accept
-        const name = json.name ?? json.command;
-        const params = json.params ?? json.parameters ?? json.args ?? json.arguments;
-        if (!labeled && (typeof name !== 'string' || !commandExists(name.trim())))
+        const named = (item) => { const name = item.name ?? item.command; return typeof name === 'string' && commandExists(name.trim()); };
+        if (!labeled && !list.every(named))
             continue;
-        // only models write these blocks, and some commands are for the people running the bot
-        if (typeof name === 'string' && getCommand(name.trim())?.operatorOnly)
-            found = { ...position, error: `${withoutBang(name.trim())} can only be used by a player, not by you.` };
-        else
-            found = { ...position, ...buildCommand(name, params) };
+        found = { ...position, ...readCommands(list) };
     }
     return found;
 }
@@ -457,26 +520,44 @@ export function getCommandSpec() {
     }));
 }
 
+// words that say nothing in a param's description when the rest of it only repeats the command's own
+const EMPTY_WORDS = new Set(('a an the this that it its is are of to in on by for or and with from at we you your trying which what where who how far many much ' +
+    'number quantity amount name value time times if left out leave nearest given one first opposite coordinate item thing each look list get close whether enable disable command').split(' '));
+const wordsOf = (text) => text.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().match(/[a-z]+|-?\d+/g)?.map(word => word.length > 3 ? word.replace(/s$/, '') : word) ?? [];
+
+/** Whether a param's description says something its name, its type and the command's description do not. */
+function addsSomething(command, name, param) {
+    const known = new Set(wordsOf(`${command.name} ${command.description} ${name} ${describeType(param)} ${param.type === 'Target' ? TARGET_DOCS : ''}`));
+    const text = param.type === 'ItemCounts' ? param.description.replace(/, like \{.*?\}/, '') : param.description; // one example, with the type, will do
+    if (/[*"]/.test(text)) return true; // a sign or a word to write as it stands, like * for all bots
+    return wordsOf(text).some(word => !known.has(word) && !EMPTY_WORDS.has(word));
+}
+
+/**
+ * The docs of every command, for the prompt. They are most of it, so each command is one line, and a param's
+ * description is left out when it only says the command's again. The forms and the errors have them all.
+ */
 export function getCommandDocs(agent) {
     let docs = `\n*COMMAND DOCS\nYou can use the following commands to perform actions and get information about the world.\n` +
         `To use a command, end your response with a code block labeled "command" that holds a JSON object with the command's name and params, like this:\n` +
         commandBlock('collectBlocks', { type: 'oak_log', num: 10 }) + '\n' +
-        `Leave out "params" for a command without any, and leave out an optional param to get its default. Use one command per response, at the very end of it: anything after it is ignored. ` +
+        `Leave out "params" for a command without any, and leave out an optional param to get its default. Use one block per response, at the very end of it: anything after it is ignored. ` +
+        `To do several things in a row, put up to ${MAX_STEPS} commands in that block as a list, like [{"name": "craftRecipe", "params": {"recipe_name": "stick"}}, {"name": "craftRecipe", "params": {"recipe_name": "wooden_pickaxe"}}]. ` +
+        `They run in order without waiting for you, which saves the seconds each answer takes, and you get all their results. ` +
+        `The rest is dropped when one fails or is interrupted, you are hurt or an enemy comes near. Put "optional": true beside the name of one the rest does not hang on, and the list goes on when it does not work. List what you are sure of, and end the list where you need to see a result before you can decide. ` +
         `Only these blocks run commands. Writing a command's name in your message does nothing, so you can mention commands freely, ` +
         `but don't say you are doing something without the block. Never write the old form with an exclamation mark.\n` +
-        TARGET_DOCS;
+        sightRule('commands') + TARGET_DOCS;
     for (let command of commandList) {
         if (command.operatorOnly || agent.blocked_actions?.map(withBang).includes(command.name)) {
             continue;
         }
-        docs += withoutBang(command.name) + ': ' + command.description + '\n';
-        const params = commandParams(command);
-        if (params.length > 0) {
-            docs += 'Params:\n';
-            for (const [name, param] of params) {
-                docs += `${name}: (${describeType(param)}) ${param.description}\n`;
-            }
-        }
+        if (command.name === '!newAction' && settings.allow_insecure_coding === false)
+            continue; // it would only answer that it is off
+        docs += withoutBang(command.name) + ': ' + command.description.trim();
+        const params = commandParams(command).map(([name, param]) =>
+            `${name}: (${describeType(param).replace(TYPE_NAMES.ItemCounts, 'item names and counts, like {"oak_log": 5, "coal": 12}')})${addsSomething(command, name, param) ? ' ' + param.description.trim().replace(/\.$/, '') : ''}`);
+        docs += (params.length > 0 ? ' Params: ' + params.join('; ') : '') + '\n';
     }
     return docs + '*\n';
 }

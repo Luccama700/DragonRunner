@@ -27,7 +27,7 @@ test('functions without full docs are still listed', async () => {
     await library.initSkillLibrary();
     const docs = await library.getRelevantSkillDocs('Navigate to the given position', 3);
     const listed = docs.split('### Other available functions')[1];
-    assert.match(listed, /skills\.collectBlock\(bot, blockType, num=1, exclude=null\): /);
+    assert.match(listed, /skills\.collectBlock\(bot, blockType, num=1, exclude=null, max_seconds=null\): /);
     assert.match(listed, /world\.getNearestBlock\(/);
     assert.ok(!listed.includes('skills.placeBlock('), 'placeBlock has full docs, so it should not be listed again');
 });

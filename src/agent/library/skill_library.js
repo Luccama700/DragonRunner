@@ -1,6 +1,7 @@
 import { cosineSimilarity } from '../../utils/math.js';
 import { getSkillDocs, getSkillSignatures } from './index.js';
 import { wordOverlapScore } from '../../utils/text.js';
+import { sightRule } from './sight.js';
 
 export class SkillLibrary {
     constructor(agent,embedding_model) {
@@ -8,7 +9,7 @@ export class SkillLibrary {
         this.embedding_model = embedding_model;
         this.skill_docs_embeddings = {};
         this.skill_docs = null;
-        this.always_show_skills = ['skills.placeBlock', 'skills.wait', 'skills.breakBlockAt']
+        this.always_show_skills = ['skills.placeBlock', 'skills.wait', 'skills.breakBlockAt', 'skills.waitUntil', 'skills.checkedStep']
     }
     async initSkillLibrary() {
         const skillDocs = getSkillDocs();
@@ -30,7 +31,7 @@ export class SkillLibrary {
         }
         this.always_show_skills_docs = {};
         for (const skillName of this.always_show_skills) {
-            this.always_show_skills_docs[skillName] = this.skill_docs.find(doc => doc.includes(skillName));
+            this.always_show_skills_docs[skillName] = this.skill_docs.find(doc => doc.startsWith(skillName + '\n')); // its own docs, not others that mention it
         }
     }
 
@@ -82,7 +83,7 @@ export class SkillLibrary {
             }
         });
         
-        let relevant_skill_docs = '#### RELEVANT CODE DOCS ###\nThe following functions are available to use:\n';
+        let relevant_skill_docs = '#### RELEVANT CODE DOCS ###\nThe following functions are available to use:\n' + sightRule('code');
         relevant_skill_docs += Array.from(selected_docs).join('\n### ');
 
         // list the rest by signature so the agent still knows they exist

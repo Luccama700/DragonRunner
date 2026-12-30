@@ -5,11 +5,15 @@ import { SkillLibrary } from "../agent/library/skill_library.js";
 import { stringifyTurns } from '../utils/text.js';
 import { getCommand } from '../agent/commands/index.js';
 import settings from '../agent/settings.js';
+import { untilAlive } from '../agent/library/senses.js';
 import { promises as fs } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { selectAPI, createModel } from './_model_map.js';
 import { profileDefaults } from '../utils/profiles.js';
+
+// what the providers give back as an answer when their model could not be reached
+const OUTAGE = /^\W*(my brain disconnected|no response data)/i;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -120,6 +124,9 @@ export class Prompter {
 
     async replaceStrings(prompt, messages, examples=null, to_summarize=[]) {
         prompt = prompt.replaceAll('$NAME', this.agent.name);
+        // a profile that shows the memory and not the notes would hide the facts and what writeNote keeps
+        if (prompt.includes('$MEMORY') && !prompt.includes('$NOTES'))
+            prompt = prompt.replace(/^.*\$MEMORY/m, line => 'YOUR NOTES:\n$NOTES\n' + line);
 
         if (prompt.includes('$STATS')) {
             let stats = await getCommand('!stats').perform(this.agent) + '\n';
@@ -143,7 +150,7 @@ export class Prompter {
                 let command = parseCommandBlock(msg.content);
                 if (!command && containsLegacyCommand(msg.content) === '!newAction')
                     command = parseLegacyCommand(msg.content);
-                return command?.commandName === '!newAction' ? command.params.prompt : null;
+                return command && [command, ...(command.next ?? [])].find(step => step.commandName === '!newAction')?.params?.prompt || null;
             };
             const code_task_content = messages.slice().reverse().map(newActionPrompt).find(prompt => prompt) || '';
 
@@ -156,16 +163,18 @@ export class Prompter {
             prompt = prompt.replaceAll('$EXAMPLES', await examples.createExampleMessage(messages));
         if (prompt.includes('$MAX_MEMORY_CHARS'))
             prompt = prompt.replaceAll('$MAX_MEMORY_CHARS', this.agent.history.max_memory_chars);
+        if (prompt.includes('$NOTES'))
+            prompt = prompt.replaceAll('$NOTES', () => this.agent.bank.promptBlock());
         if (prompt.includes('$MEMORY'))
-            prompt = prompt.replaceAll('$MEMORY', this.agent.history.memory);
+            prompt = prompt.replaceAll('$MEMORY', () => this.agent.history.memory); // a function, or a $' in the text would copy in the rest of the prompt
         if (prompt.includes('$TO_SUMMARIZE'))
-            prompt = prompt.replaceAll('$TO_SUMMARIZE', stringifyTurns(to_summarize));
+            prompt = prompt.replaceAll('$TO_SUMMARIZE', () => stringifyTurns(to_summarize));
         if (prompt.includes('$CONVO'))
-            prompt = prompt.replaceAll('$CONVO', 'Recent conversation:\n' + stringifyTurns(messages));
+            prompt = prompt.replaceAll('$CONVO', () => 'Recent conversation:\n' + stringifyTurns(messages));
         if (prompt.includes('$SELF_PROMPT')) {
             // if active or paused, show the current goal
             let self_prompt = !this.agent.self_prompter.isStopped() ? `YOUR CURRENT ASSIGNED GOAL: "${this.agent.self_prompter.prompt}"\n` : '';
-            prompt = prompt.replaceAll('$SELF_PROMPT', self_prompt);
+            prompt = prompt.replaceAll('$SELF_PROMPT', () => self_prompt);
         }
 
         // check if there are any remaining placeholders with syntax $<word>
@@ -184,23 +193,34 @@ export class Prompter {
         this.last_prompt_time = Date.now();
     }
 
-    async promptConvo(messages) {
+    /** One question beside a command that runs (checks.js): asked once, and no other prompt is held up or thrown away for it. */
+    async promptCheck(messages) {
+        const prompt = await this.replaceStrings(this.profile.conversing, messages, this.convo_examples);
+        const generation = await this.chat_model.sendRequest(messages, prompt);
+        await this._saveLog(prompt, messages, generation, 'check');
+        return typeof generation === 'string' ? generation.split('</think>').at(-1).trim() : '';
+    }
+
+    /** on_text, if given, hears the answer as it is written, when the model can do that (see HeadStart in tempo.js). */
+    async promptConvo(messages, on_text = null) {
         this.most_recent_msg_time = Date.now();
         let current_msg_time = this.most_recent_msg_time;
 
+        let outages = 0;
         for (let i = 0; i < 3; i++) { // try 3 times to avoid hallucinations
             await this.checkCooldown();
             if (current_msg_time !== this.most_recent_msg_time) {
                 return '';
             }
 
+            if (this.agent.bot) await untilAlive(this.agent.bot);
             let prompt = this.profile.conversing;
             prompt = await this.replaceStrings(prompt, messages, this.convo_examples);
             this.last_system_prompt = prompt; // kept for the MindServer page, which shows it as it was sent
             let generation;
 
             try {
-                generation = await this.chat_model.sendRequest(messages, prompt);
+                generation = await (on_text && this.chat_model.streams ? this.chat_model.sendRequest(messages, prompt, on_text) : this.chat_model.sendRequest(messages, prompt));
                 if (typeof generation !== 'string') {
                     console.error('Error: Generated response is not a string', generation);
                     throw new Error('Generated response is not a string');
@@ -223,6 +243,17 @@ export class Prompter {
                 generation = afterThink
             }
 
+            // a model that can not be reached says so in words. Taken for an answer, a goal loop asked again at once for
+            // as long as the outage lasted, and its history filled with that line. With a goal it is waited out
+            const goes_on = this.agent.self_prompter?.isActive?.();
+            if (OUTAGE.test(generation) && (goes_on || outages < 2)) {
+                const wait = Math.min((this.outage_ms ?? 5000) * 2 ** outages++, 60000);
+                console.warn(`${this.agent.name} got no answer from its model. Asking again in ${Math.round(wait / 1000)} s.`);
+                await new Promise(resolve => setTimeout(resolve, wait));
+                if (current_msg_time !== this.most_recent_msg_time || (goes_on && !this.agent.self_prompter.isActive())) return '';
+                i--;
+                continue;
+            }
             return generation;
         }
 
@@ -253,7 +284,10 @@ export class Prompter {
         await this.checkCooldown();
         let prompt = this.profile.saving_memory;
         prompt = await this.replaceStrings(prompt, null, null, to_summarize);
-        let resp = await this.chat_model.sendRequest([], prompt);
+        // asked once, where a model can: sendRequest may ask again until there is an answer, and for a summary that is
+        // refused that is never. The history asks again itself, and lets the oldest turns go when it goes on for long
+        const model = this.chat_model;
+        let resp = await (model.sendOnce ? model.sendOnce([], prompt) : model.sendRequest([], prompt));
         await this._saveLog(prompt, to_summarize, resp, 'memSaving');
         if (resp?.includes('</think>')) {
             const [_, afterThink] = resp.split('</think>')

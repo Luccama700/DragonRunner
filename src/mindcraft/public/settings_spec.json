@@ -81,6 +81,11 @@
         "description": "Length the agent is asked to keep its memory summary under. A summary is cut off at 1.5 times this",
         "default": 4000
     },
+    "max_history_chars": {
+        "type": "number",
+        "description": "Most characters of recent messages to keep in context. Older ones are summarized earlier when a few are very long",
+        "default": 300000
+    },
     "num_examples": {
         "type": "number",
         "description": "Number of examples to select to help prompt better LLM responses",
@@ -100,6 +105,16 @@
         "type": "boolean",
         "description": "Whether to log all prompts to file. Can be very verbose.",
         "default": false
+    },
+    "plan_ahead": {
+        "type": "boolean",
+        "description": "With a goal on and no cooldown in the profile, ask for the next command while a long one still runs",
+        "default": true
+    },
+    "start_early": {
+        "type": "boolean",
+        "description": "With a goal on, start the first command of a list while the model still writes the rest, if its api streams (anthropic)",
+        "default": true
     },
     "show_command_syntax": {
         "type": "string",
@@ -132,6 +147,21 @@
         "description": "Number of minutes to allow code execution. -1 for no timeout",
         "default": -1
     },
+    "code_stall_secs": {
+        "type": "number",
+        "description": "Seconds newAction code may go without changing anything before it is stopped. 0 to never stop it",
+        "default": 20
+    },
+    "code_memory_mb": {
+        "type": "number",
+        "description": "The most MB a program the bot writes may hold in buffers, which are outside the heap and its limit",
+        "default": 256
+    },
+    "code_process_mb": {
+        "type": "number",
+        "description": "The agent process is ended and started again when it takes more MB than this while such a program runs. 0 for no limit",
+        "default": 3000
+    },
     "listen_cooldown": {
         "type": "number",
         "description": "Milliseconds to wait after a player's message before answering, so that several messages sent in a row are answered together. 0 answers each at once.",
@@ -141,6 +171,12 @@
         "type": "number",
         "description": "Chunks around the bot that it asks the server for. The server's own view distance caps it. 0 for the default, 12.",
         "default": 8
+    },
+    "sight": {
+        "type": "string",
+        "description": "What the bot knows of blocks. 'xray': every loaded block, also inside rock. 'honest': only those it can see from where it is, or has seen before.",
+        "options": ["xray", "honest"],
+        "default": "xray"
     },
     "spawn_timeout": {
         "type": "number",

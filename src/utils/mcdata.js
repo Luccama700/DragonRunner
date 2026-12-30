@@ -1,14 +1,17 @@
+import { demandPatches } from './patches.js';
+import { fixEnchants } from './enchants.js';
 import minecraftData from 'minecraft-data';
 import settings from '../agent/settings.js';
 import { createBot } from 'mineflayer';
+import { limitAwaits } from '../agent/library/progress.js';
 import prismarine_items from 'prismarine-item';
 import { pathfinder } from 'mineflayer-pathfinder';
 import { plugin as pvp } from 'mineflayer-pvp';
 import { plugin as collectblock } from 'mineflayer-collectblock';
 import { plugin as autoEat } from 'mineflayer-auto-eat';
-import plugin from 'mineflayer-armor-manager';
 import { startTickPhase } from './tick.js';
-const armorManager = plugin;
+import { startSight } from '../agent/library/sight.js';
+import { leavesForWays } from '../agent/library/leaf_rule.js';
 let mc_version = settings.minecraft_version;
 let mcdata = null;
 let Item = null;
@@ -54,6 +57,7 @@ export const WOOL_COLORS = [
 
 
 export function initBot(username) {
+    demandPatches(); // (r4) not one step with packages that lack a patch of this tree
     const options = {
         username: username,
         host: settings.host,
@@ -126,13 +130,15 @@ export function initBot(username) {
     bot.loadPlugin(pvp);
     bot.loadPlugin(collectblock);
     bot.loadPlugin(autoEat);
-    bot.loadPlugin(armorManager); // auto equip armor
+    // armour picked up is put on by the agent (by_hand.js): the armor manager took the gold off in the Nether for it
     bot.once('resourcePack', () => {
         bot.acceptResourcePack();
     });
 
     // what acts after the pathfinder and the other plugins have had their turn in a tick
     startTickPhase(bot, 'late');
+    startSight(bot);
+    leavesForWays(bot); // (r4) leaves carried go into bridges and pillars first, see leaf_rule.js
 
     // Minecraft sizes the player with floats, 0.6F wide and 1.8F tall, so the server's hitbox is a hair bigger than
     // the 0.3 and 1.8 that mineflayer's physics uses. A bot pressed against a wall or ceiling is then about 1e-8 of a
@@ -146,9 +152,31 @@ export function initBot(username) {
     };
     bot.once('login', matchServerHitbox);
     bot.once('spawn', matchServerHitbox);
+    bot.once('login', () => boundToolSearch(bot));
+    bot.once('spawn', () => boundToolSearch(bot));
     bot.once('login', () => useVersion(bot.version));
+    bot.once('login', () => limitAwaits(bot));
+    bot.once('login', () => fixEnchants(bot));
+    // no blow through a wall. Loaded here, since it needs the skills, and they need this file
+    bot.once('login', () => import('../agent/library/blows.js').then(({ gateBlows }) => gateBlows(bot)).catch(err => console.error('No gate on blows:', err)));
 
     return bot;
+}
+
+/**
+ * Asked to get a missing tool from a chest, mineflayer-tool looks in the chests it knows and then calls itself
+ * again, tool or no tool. With no chests to look in (nothing here ever gives it any) that is a loop that waits for
+ * nothing: no timer and no packet gets a turn, and every round is kept in memory. The collect plugin asks this way
+ * before each dig, so a pickaxe that broke on the way to an ore froze the bot and used up 1.4 GB in seconds.
+ * Without chests it is now asked for a tool the bot carries, and says NoItem when there is none.
+ */
+export function boundToolSearch(bot) {
+    const tool = bot.tool;
+    if (!tool || tool.search_bounded) return;
+    tool.search_bounded = true;
+    const equipForBlock = tool.equipForBlock.bind(tool);
+    tool.equipForBlock = (block, options = {}, cb) =>
+        equipForBlock(block, tool.chestLocations.length > 0 ? options : { ...options, getFromChest: false }, cb);
 }
 
 /** Loads the game data of a Minecraft version. Done when a bot logs in, and by tests that have no bot. */
@@ -306,7 +334,7 @@ export function isSmeltable(itemName) {
 }
 
 export function getSmeltingFuel(bot) {
-    let fuel = bot.inventory.items().find(i => i.name === 'coal' || i.name === 'charcoal' || i.name === 'blaze_rod')
+    let fuel = bot.inventory.items().find(i => i.name === 'coal' || i.name === 'charcoal')
     if (fuel)
         return fuel;
     fuel = bot.inventory.items().find(i => i.name.includes('log') || i.name.includes('planks'))

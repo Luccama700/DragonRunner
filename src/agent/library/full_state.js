@@ -7,6 +7,7 @@ import {
     getBlockAtPosition,
     getFirstBlockAboveHead
 } from "./world.js";
+import { bodyState } from './senses.js';
 import { serverProxy } from '../mindserver_proxy.js';
 
 export function getFullState(agent) {
@@ -70,6 +71,7 @@ export function getFullState(agent) {
             timeOfDay: bot.time.timeOfDay,
             timeLabel
         },
+        body: bodyState(bot),
         action: {
             current: activity.current,
             kind: activity.kind,

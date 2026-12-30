@@ -34,11 +34,12 @@ function step(key) {
  * Walks everything reachable from root, breadth first, so the paths found are the shortest.
  * @param {object} root - where to start, like the bot given to generated code.
  * @param {Map<object, string>} targets - objects that must not be reachable, with a name for each.
- * @param {object} options - rootName for the paths, maxDepth, maxNodes, maxPaths (per target), and skip: objects not to enter.
+ * @param {object} options - rootName for the paths, maxDepth, maxNodes, maxPaths (per target), skip: objects not to enter,
+ *   and unwrap: what gives the host's own object for a wrapped one.
  * @returns {{found: {target: string, path: string}[], visited: number, truncated: boolean}}
  */
 export function findReachable(root, targets, options = {}) {
-    const { rootName = 'bot', maxDepth = 8, maxNodes = 500000, maxPaths = 5, skip = [] } = options;
+    const { rootName = 'bot', maxDepth = 8, maxNodes = 500000, maxPaths = 5, skip = [], unwrap = (value) => value } = options;
     const skipped = builtins();
     for (const s of skip) skipped.add(s);
     const seen = new Set([root]);
@@ -50,7 +51,7 @@ export function findReachable(root, targets, options = {}) {
 
     const visit = (value, path, next) => {
         if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return;
-        const target = targets.get(value);
+        const target = targets.get(value) ?? targets.get(unwrap(value)); // also one that comes wrapped, and would work all the same
         if (target) {
             const count = per_target.get(target) ?? 0;
             if (count < maxPaths) found.push({ target, path });

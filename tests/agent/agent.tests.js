@@ -10,7 +10,74 @@ import { commandBlock } from '../../src/agent/commands/index.js';
 const code = (source) => '```\n' + source + '\n```';
 // what the model writes to use a command
 const use = (name, params) => commandBlock(name, params);
+// and several at once: [name, params], ...
+const list = (...steps) => '```command\n' + JSON.stringify(steps.map(([name, params]) => ({ name, params }))) + '\n```';
 const xyz = (pos) => `${pos.x}, ${pos.y}, ${pos.z}`;
+// runs a query on the agent and gives what it answers
+const ask = (agent, name, params = {}) => new Promise((resolve, reject) => {
+    agent.socket.emit('run-command', agent.name, { name, params }, ({ result, error }) => error ? reject(new Error(error)) : resolve(result));
+});
+
+/**
+ * Puts a creeper near the agent, which is digging obsidian or not, on hard, and watches the agent until the creeper is
+ * gone or ten seconds have passed: it has to come out of it with `least` health.
+ */
+async function creeperComes(context, { at: spot = [8, 0, 2], shield = false, digs = true, least, after }) {
+    const { agent, command, at, fill, bot } = context;
+    const place = at(...spot);
+    const track = [];
+    try {
+        await command('/difficulty hard');
+        if (shield) await command(`/item replace entity ${agent.name} weapon.offhand with shield`);
+        if (digs) {
+            await command(`/give ${agent.name} diamond_pickaxe`);
+            await fill(0, -1, 0, 14, -1, 6, 'bedrock'); // the blast leaves the floor
+            await fill(1, 0, 2, 1, 1, 2, 'obsidian'); // nine seconds a block
+            await sleep(500);
+            agent.command('!collectBlocks("obsidian", 1)');
+            await waitFor(() => (bot.players[agent.name]?.entity?.heldItem?.name === 'diamond_pickaxe'), 10000, 'the agent to take its pickaxe');
+            await sleep(1000);
+        }
+        await command(`/summon creeper ${place.x + 0.5} ${place.y} ${place.z + 0.5} {Tags:["test_creeper"]}`);
+        const start = Date.now();
+        while (Date.now() - start < 10000) {
+            await sleep(200);
+            const seen = bot.players[agent.name]?.entity;
+            const creeper = Object.values(bot.entities).find(entity => entity.name === 'creeper' && entity.position.distanceTo(place) < 30);
+            if (seen) track.push(`${seen.metadata?.[9]?.toFixed(0)}@${creeper ? creeper.position.distanceTo(seen.position).toFixed(1) + ((creeper.metadata?.[16] ?? -1) > 0 ? '!' : '') : 'gone'}${(seen.metadata?.[8] ?? 0) & 1 ? ' shield up' : ''}, facing ${(seen.yaw * 180 / Math.PI).toFixed(0)}`);
+            const health = seen?.metadata?.[9] ?? 0;
+            assert.ok(health >= least, `it has ${health} health left. Health@distance (! lit): ${track.join(' ')}`);
+            if (!creeper && Date.now() - start > 3000) break;
+        }
+        await after?.(context);
+        if (process.env.TRACK) console.log(`        ${track.join(' ')}`);
+    } catch (err) {
+        throw new Error(`${err.message}\n${track.join(' ')}`);
+    } finally {
+        await command('/kill @e[tag=test_creeper]');
+        await command('/difficulty easy');
+    }
+}
+
+/** Watches the agent, which is under water in a shaft at (9, 0, 9), until it has breathed for three seconds: it may not drown, or swim down again. */
+async function breathes({ agent, at, bot }) {
+    const track = [];
+    let top = -Infinity, sank = 0, low = 300, breathed = 0;
+    const start = Date.now();
+    while (Date.now() - start < 45000 && breathed < 12) {
+        await sleep(250);
+        const seen = bot.players[agent.name]?.entity;
+        if (!seen) continue;
+        const y = seen.position.y - at(0, 0, 0).y, air = seen.metadata?.[1] ?? 300, health = seen.metadata?.[9] ?? 20;
+        track.push(`${y.toFixed(1)}/${air}/${health.toFixed(0)}`);
+        assert.ok(health > 0 && seen.position.distanceTo(at(9, 3, 9)) < 8, `it drowned after ${((Date.now() - start) / 1000).toFixed(0)} s. Height/air/health: ${track.join(' ')}`);
+        low = Math.min(low, air);
+        if (low < 200) { top = Math.max(top, y); sank = Math.max(sank, top - y); }
+        breathed = low < 280 && air >= 295 ? breathed + 1 : 0;
+    }
+    assert.ok(breathed >= 12, `it got no air. Height/air/health: ${track.join(' ')}`);
+    assert.ok(sank < 2, `it swam down again, ${sank.toFixed(1)} blocks. Height/air/health: ${track.join(' ')}`);
+}
 
 export const tests = [
     {
@@ -254,6 +321,60 @@ export const tests = [
         }
     },
     {
+        name: 'runs a list of commands from one answer, and stops it where one fails',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'make a pickaxe', respond: list(['craftRecipe', { recipe_name: 'oak_planks', num: 3 }], ['craftRecipe', { recipe_name: 'crafting_table' }],
+                ['craftRecipe', { recipe_name: 'stick' }], ['craftRecipe', { recipe_name: 'wooden_pickaxe' }], ['equip', { item_name: 'wooden_pickaxe' }]) },
+            { match: '5 of 5, equip', respond: list(['craftRecipe', { recipe_name: 'iron_pickaxe' }], ['equip', { item_name: 'iron_pickaxe' }]) },
+            { match: 'Stopped here: it did not work\\. Not run: equip', respond: 'I have no iron.' },
+        ],
+        run: async ({ agent, command }) => {
+            await command(`/give ${agent.name} oak_log 3`);
+            await sleep(500);
+            agent.say('make a pickaxe');
+            await agent.expectOutput(/I have no iron/, 40000);
+            await agent.untilIdle();
+            assert.equal(agent.inventory.wooden_pickaxe, 1);
+            assert.ok(!agent.outputs.some(output => /equip item_name="iron_pickaxe"/.test(output)), 'it went on after a step that failed');
+        }
+    },
+    {
+        name: 'stops a list of commands at a block it can not get to',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'go to the gold', respond: list(['goTo', { target: { block_type: 'gold_block' }, closeness: 1 }], ['equip', { item_name: 'stick' }]) },
+            { match: 'Stopped here: it did not work\\. Not run: equip', respond: 'I can not get up there.' },
+        ],
+        run: async ({ agent, command, fill }) => {
+            await fill(9, 7, 9, 9, 7, 9, 'gold_block');
+            await command(`/give ${agent.name} stick`);
+            await sleep(500);
+            agent.say('go to the gold');
+            await agent.expectOutput(/I can not get up there/, 60000);
+        }
+    },
+    {
+        name: 'plans its next command while it still walks, with a goal on',
+        gamemode: 'survival',
+        rules: ({ at }) => [
+            { match: 'PLANNING AHEAD', respond: use('equip', { item_name: 'stick' }) },
+            { match: 'Go on with your goal', respond: [use('goTo', { target: { block_loc: [at(12, 0, 12).x, at(12, 0, 12).y, at(12, 0, 12).z] }, closeness: 1 }), 'I have nothing left to do.'] },
+            { match: 'quipped stick', respond: [use('endGoal'), 'That is all.'] },
+        ],
+        run: async ({ agent, command, readLog }) => {
+            await command(`/give ${agent.name} stick`);
+            await sleep(500);
+            agent.command(`!goal("Fetch it ${agent.tag}")`);
+            await agent.expectOutput(/endGoal/, 30000).finally(() => agent.command('!endGoal'));
+            const log = readLog();
+            const [asked, walked, equipped] = ['Mock model matched /PLANNING AHEAD/', 'Agent executed: !goTo', 'executing command: !equip'].map(text => log.indexOf(text));
+            assert.ok(asked >= 0 && asked < walked, 'it was not asked for the next command during the walk');
+            assert.ok(walked < equipped);
+            assert.doesNotMatch(log.substring(walked, equipped), /Mock model/, 'it was asked again after the walk');
+        }
+    },
+    {
         name: 'smelts without restarting, and can craft with what it smelted',
         gamemode: 'survival',
         run: async ({ agent, command, readLog }) => {
@@ -286,6 +407,125 @@ export const tests = [
             } finally {
                 await command(`/setblock ${near.x} ${near.y} ${near.z} air`);
                 await command(`/setblock ${far.x} ${far.y} ${far.z} air`);
+            }
+        }
+    },
+    {
+        name: 'loads a furnace with startSmelting, is free to go, is told when it is done, and never burns blaze rods',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'smelt the iron', respond: 'On it.\n' + use('startSmelting', { item_name: 'raw_iron', num: 3 }) },
+            { match: '3 iron_ingot done in the furnace', respond: 'It is done.\n' + use('collectSmelted') },
+        ],
+        run: async ({ agent, command, at }) => {
+            const spot = at(4, 0, 2);
+            try {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} furnace`);
+                await command(`/give ${agent.name} blaze_rod 2`);
+                await command(`/give ${agent.name} coal 1`);
+                await command(`/give ${agent.name} raw_iron 3`);
+                await sleep(500);
+                const start = Date.now();
+                agent.say('smelt the iron');
+                await agent.expectOutput(/On it/, 5000);
+                await waitFor(() => !agent.inventory.raw_iron, 8000, 'the iron to be in the furnace');
+                await agent.untilIdle(5000);
+                assert.ok(Date.now() - start < 10000, `it was held for ${Date.now() - start} ms`);
+                agent.command('!stats');
+                await agent.expectOutput(/Furnaces at work: 3 raw_iron at .* done in \d+ s/, 5000);
+                agent.outputs.length = 0;
+                agent.command(`!goTo("${xyz(at(12, 0, 12))}", 1)`);
+                await agent.expectOutput(/reached/i, 15000);
+                await agent.expectOutput(/It is done/, 45000);
+                await waitFor(() => agent.inventory.iron_ingot === 3, 20000, 'the ingots to be fetched');
+                assert.equal(agent.inventory.blaze_rod, 2);
+                agent.outputs.length = 0;
+                agent.command('!stats');
+                assert.doesNotMatch(await agent.expectOutput(/STATS/, 5000), /Furnaces at work/);
+            } finally {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} air`);
+            }
+        }
+    },
+    {
+        name: 'startSmelting shares items out over furnaces it carries, mixes fuels, and takes the furnaces along again',
+        gamemode: 'survival',
+        run: async ({ agent, command }) => {
+            await command(`/give ${agent.name} stone_pickaxe 1`);
+            await command(`/give ${agent.name} furnace 2`);
+            await command(`/give ${agent.name} oak_planks 1`);
+            await command(`/give ${agent.name} birch_log 3`);
+            await command(`/give ${agent.name} beef 4`);
+            await sleep(500);
+            agent.command('!startSmelting("beef", 4, 2)');
+            // two items take 400 ticks: a plank burns 300 and a log as long
+            const said = await agent.expectOutput(/Go on with something else/, 20000);
+            assert.equal(said.match(/Smelting 2 beef into cooked_beef/g)?.length, 2, said);
+            assert.match(said, /1 oak_planks and 1 birch_log/);
+            await sleep(21000);
+            agent.outputs.length = 0;
+            agent.command('!collectSmelted');
+            await agent.expectOutput(/Collected 4 cooked_beef\./, 30000);
+            await waitFor(() => agent.inventory.furnace === 2 && agent.inventory.cooked_beef === 4, 5000, 'the furnaces and the beef to be carried');
+        }
+    },
+    {
+        name: 'a smeltItem that is called off leaves the furnace at work, and a restart remembers it',
+        gamemode: 'survival',
+        run: async ({ agent, command, at, readLog }) => {
+            const spot = at(4, 0, 2);
+            try {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} furnace`);
+                await command(`/give ${agent.name} coal 1`);
+                await command(`/give ${agent.name} raw_iron 3`);
+                await sleep(500);
+                agent.command('!smeltItem("raw_iron", 3)');
+                await sleep(5000);
+                agent.command('!stop');
+                await agent.untilIdle(10000);
+                agent.command('!restart');
+                await waitFor(() => /Restored 1 furnace\(s\) at work/.test(readLog()), 30000, 'the agent to come back and remember');
+                await sleep(4000);
+                await agent.untilIdle(30000);
+                agent.outputs.length = 0;
+                agent.command('!stats');
+                await agent.expectOutput(/Furnaces at work: 3 (raw_iron|iron_ingot)/, 10000);
+                // before the last ten seconds it says how long, and does not stand and wait
+                for (let i = 0; i < 8 && !agent.outputs.some(output => /Collected/.test(output)); i++) {
+                    agent.command('!collectSmelted');
+                    await sleep(1000);
+                    await agent.untilIdle(15000);
+                    await sleep(3000);
+                }
+                await agent.expectOutput(/Collected 3 iron_ingot/, 1000);
+                assert.equal(agent.inventory.iron_ingot, 3);
+            } finally {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} air`);
+            }
+        }
+    },
+    {
+        name: 'a smeltItem that was called off and is given again stays with its furnace and brings what it made',
+        gamemode: 'survival',
+        run: async ({ agent, command, at }) => {
+            const spot = at(4, 0, 2);
+            try {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} furnace`);
+                await command(`/give ${agent.name} coal 1`);
+                await command(`/give ${agent.name} raw_iron 2`);
+                await sleep(500);
+                agent.command('!smeltItem("raw_iron", 2)');
+                await sleep(3000);
+                agent.command('!stop');
+                await agent.untilIdle(10000);
+                agent.command('!smeltItem("raw_iron", 2)');
+                await agent.expectOutput(/Collected 2 iron_ingot/, 35000);
+                await agent.untilIdle(5000);
+                assert.equal(agent.inventory.iron_ingot, 2);
+                agent.command('!smeltItem("raw_iron", 2)');
+                await agent.expectOutput(/do not have enough raw_iron/, 5000);
+            } finally {
+                await command(`/setblock ${xyz(spot).replaceAll(',', '')} air`);
             }
         }
     },
@@ -329,6 +569,84 @@ export const tests = [
         }
     },
     {
+        name: 'memory: keeps the chest it used and a named place, and goes back there',
+        gamemode: 'survival',
+        run: async ({ agent, command, at, fill }) => {
+            await fill(4, 0, 2, 4, 0, 2, 'chest');
+            await command(`/give ${agent.name} cobblestone 12`);
+            agent.command('!putInChest("cobblestone", 10)');
+            await agent.expectOutput(/put 10 cobblestone in the chest/, 30000);
+            const chest = at(4, 0, 2);
+            const facts = () => JSON.parse(readFileSync(`./bots/${agent.name}/facts.json`, 'utf8'));
+            const kept = await waitFor(() => Object.values(facts().places).find(place => place.kind === 'chest' && place.x === chest.x && place.z === chest.z), 5000, 'the chest to be written down');
+            assert.deepEqual([kept.y, kept.dimension, kept.items], [chest.y, agent.state.gameplay.dimension, { cobblestone: 10 }]);
+            const far = at(12, 0, 12);
+            agent.command(`!rememberPlace("far corner", "a test", "${far.x}, ${far.y}, ${far.z}")`);
+            await agent.expectOutput(/Remembered far corner/);
+            agent.command('!goToPlace("Far Corner")');
+            await waitFor(() => {
+                const p = agent.state.gameplay.position;
+                return Math.hypot(p.x - far.x - 0.5, p.z - far.z - 0.5) < 3;
+            }, 30000, 'the agent to be at the place');
+        }
+    },
+    {
+        name: 'memory: is told of its death once it has respawned, with where it is and what it lost',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'hold on to your iron', respond: 'I hold it.' },
+            { match: /You died: .*It was at .* in \w+, and is death .* You have respawned at .* with 20 health, carrying nothing\. You had .*5 iron_ingot/.source, respond: 'I died, and I know what I lost.' },
+        ],
+        run: async ({ agent, command, at }) => {
+            await command('/gamerule keepInventory false'); // the challenges leave it on in a shared world
+            await command(`/give ${agent.name} iron_ingot 5`);
+            await command(`/item replace entity ${agent.name} armor.head with iron_helmet`);
+            agent.say('hold on to your iron');
+            await agent.expectOutput(/I hold it/);
+            await sleep(1200);
+            const home = at(2, 0, 2), dimension = agent.state.gameplay.dimension; // not always the overworld: the platform is where skill_tester was left
+            await command(`/kill ${agent.name}`);
+            await agent.expectOutput(/I died, and I know what I lost/, 15000);
+            const death = JSON.parse(readFileSync(`./bots/${agent.name}/facts.json`, 'utf8')).deaths.at(-1);
+            assert.deepEqual([death.x, death.y, death.z, death.dimension], [home.x, home.y, home.z, dimension]);
+            assert.deepEqual(death.items, { iron_ingot: 5, iron_helmet: 1 });
+            assert.match(death.cause, new RegExp(agent.name));
+        }
+    },
+    {
+        name: 'memory: writes down both ends of a nether portal, and the way into the End',
+        gamemode: 'creative', // goes through at once
+        run: async ({ agent, command, at, fill }) => {
+            const places = () => Object.values(JSON.parse(readFileSync(`./bots/${agent.name}/facts.json`, 'utf8')).places).filter(place => place.kind === 'portal');
+            const gate = at(8, 1, 8), home = at(2, 0, 2);
+            try {
+                await fill(7, 0, 8, 10, 4, 8, 'obsidian');
+                await fill(8, 1, 8, 9, 3, 8, 'nether_portal[axis=x]');
+                await command(`/tp ${agent.name} ${gate.x + 0.5} ${gate.y} ${gate.z + 0.5}`);
+                const there = await waitFor(() => places().find(place => place.dimension === 'the_nether'), 40000, 'the far end to be written down');
+                assert.equal(there.leads.dimension, 'overworld');
+                assert.ok(Math.hypot(there.leads.x - gate.x, there.leads.z - gate.z) < 3, JSON.stringify(there));
+                const here = places().find(place => place.dimension === 'overworld');
+                assert.deepEqual([here.leads.x, here.leads.y, here.leads.z], [there.x, there.y, there.z]);
+            } finally {
+                await command(`/tp ${agent.name} ${home.x + 0.5} ${home.y} ${home.z + 0.5}`);
+                await fill(7, 0, 8, 10, 4, 8, 'air');
+            }
+            await sleep(3000);
+            const end = at(11, 0, 11);
+            try {
+                await fill(11, 0, 11, 11, 0, 11, 'end_portal');
+                await command(`/tp ${agent.name} ${end.x + 0.5} ${end.y + 1} ${end.z + 0.5}`);
+                const way = await waitFor(() => places().find(place => /END portal/.test(place.note ?? '')), 30000, 'the way into the End to be written down');
+                assert.ok(Math.hypot(way.x - end.x, way.z - end.z) < 3, JSON.stringify(way));
+            } finally {
+                await fill(11, 0, 11, 11, 0, 11, 'air');
+                await command(`/tp ${agent.name} ${home.x + 0.5} ${home.y} ${home.z + 0.5}`);
+                await sleep(2000);
+            }
+        }
+    },
+    {
         name: 'fights a zombie when it is healthy',
         gamemode: 'survival',
         modes: ['aggression'],
@@ -347,7 +665,7 @@ export const tests = [
         run: async ({ agent, command, at, fill }) => {
             // in three blows, none of which is most of what it has left: that is another reaction ("I'm dying!").
             // A second blow within half a second of the first does nothing, and health must not come back between
-            await command('/gamerule natural_health_regeneration false');
+            for (const rule of ['natural_health_regeneration', 'naturalRegeneration']) await command(`/gamerule ${rule} false`); // the new name and the old
             try {
                 for (const blow of [6, 5, 4]) {
                     await command(`/damage ${agent.name} ${blow}`);
@@ -358,7 +676,7 @@ export const tests = [
                 await agent.expectOutput(/Too hurt to fight/, 15000);
                 assert.ok(!agent.outputs.some(output => /Fighting zombie/.test(output)), 'it fought anyway');
             } finally {
-                await command('/gamerule natural_health_regeneration true');
+                for (const rule of ['natural_health_regeneration', 'naturalRegeneration']) await command(`/gamerule ${rule} true`); // the new name and the old
             }
         }
     },
@@ -541,6 +859,121 @@ export const tests = [
         }
     },
     {
+        name: 'gives the model a turn when a zombie beats it during a long command',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        rules: () => [
+            { match: 'wait here', respond: use('stay', { seconds: 90 }) },
+            { match: 'stay was stopped because you are in danger[^]*by zombie', respond: 'Something is hitting me.' },
+        ],
+        run: async ({ agent, command, at }) => {
+            const spot = at(7, 0, 2);
+            agent.say('wait here');
+            await agent.untilAction('action:stay');
+            await command(`/summon zombie ${spot.x + 0.5} ${spot.y} ${spot.z + 0.5} {Tags:["test_wake"],equipment:{head:{id:"minecraft:leather_helmet"}}}`);
+            try {
+                await agent.expectOutput(/Something is hitting me/, 30000);
+                assert.ok(agent.state.gameplay.health >= 9, `health was ${agent.state.gameplay.health} by then`);
+            } finally {
+                await command('/kill @e[tag=test_wake]');
+            }
+        }
+    },
+    {
+        name: 'gives the model a turn when mobs gather round a program that paused its modes',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        rules: () => [
+            { match: 'count the stars', respond: use('newAction', { prompt: 'Count the stars.' }) },
+            { match: 'Code generation started', respond: code("for (const mode of ['self_preservation', 'self_defense', 'aggression', 'cowardice', 'unstuck']) bot.modes.pause(mode);\nlog(bot, 'one star so far');\nawait bot.waitForTicks(2000);") },
+            { match: 'newAction was stopped because you are in danger[^]*3 zombie[^]*one star so far', respond: 'They are all around me.' },
+        ],
+        run: async ({ agent, command, at, readLog }) => {
+            agent.say('count the stars');
+            await waitFor(() => /Executing code\.\.\./.test(readLog()), 20000, 'the program to start');
+            await sleep(500);
+            for (const [x, z] of [[7, 2], [2, 7], [6, 6]])
+                await command(`/summon zombie ${at(x, 0, z).x + 0.5} ${at(x, 0, z).y} ${at(x, 0, z).z + 0.5} {NoAI:1b,Tags:["test_wake"]}`);
+            try {
+                await agent.expectOutput(/They are all around me/, 8000);
+                assert.ok(!/Restarting agent|exited with code/.test(readLog()), 'the agent process restarted');
+            } finally {
+                await command('/kill @e[tag=test_wake]');
+            }
+        }
+    },
+    {
+        name: 'gives the model a turn when a creeper comes close, and only one',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        rules: () => [
+            { match: 'wait here', respond: use('stay', { seconds: 90 }) },
+            { match: 'in danger[^]*a creeper is 4 blocks away', respond: 'I trust this creeper.\n' + use('stay', { seconds: 90 }) },
+            { match: 'INTERRUPTED', respond: 'Woken again.' },
+        ],
+        run: async ({ agent, command, at }) => {
+            const spot = at(6, 0, 2);
+            agent.say('wait here');
+            await agent.untilAction('action:stay');
+            await command(`/summon creeper ${spot.x + 0.5} ${spot.y} ${spot.z + 0.5} {NoAI:1b,Tags:["test_wake"]}`);
+            try {
+                await agent.expectOutput(/I trust this creeper/, 10000);
+                await sleep(12000);
+                assert.ok(!agent.outputs.some(output => /Woken again/.test(output)), 'woken twice for the same creeper');
+                assert.equal(agent.state.action.current, 'action:stay');
+            } finally {
+                await command('/kill @e[tag=test_wake]');
+            }
+        }
+    },
+    {
+        name: 'gives the model a turn when a zombie beats it at the furnace',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        rules: () => [
+            { match: 'make iron', respond: use('smeltItem', { item_name: 'raw_iron', num: 8 }) },
+            { match: 'smeltItem was stopped because you are in danger[^]*by zombie', respond: 'Leaving the furnace.' },
+        ],
+        run: async ({ agent, command, at, readLog }) => {
+            for (const item of ['furnace 1', 'raw_iron 8', 'coal 2']) await command(`/give ${agent.name} ${item}`);
+            agent.say('make iron');
+            await waitFor(() => !agent.inventory.raw_iron && !agent.inventory.furnace, 20000, 'the iron to be in the furnace');
+            const spot = at(5, 0, 2);
+            await command(`/summon zombie ${spot.x + 0.5} ${spot.y} ${spot.z + 0.5} {Tags:["test_wake"],equipment:{head:{id:"minecraft:leather_helmet"}}}`);
+            try {
+                await agent.expectOutput(/Leaving the furnace/, 30000);
+                assert.ok(agent.state.gameplay.health >= 9, `health was ${agent.state.gameplay.health} by then`);
+                assert.ok(!/Restarting agent|exited with code/.test(readLog()), 'the agent process restarted');
+            } finally {
+                await command('/kill @e[tag=test_wake]');
+            }
+        }
+    },
+    {
+        name: 'gives the model a turn when a program that paused its modes runs out of air, and comes up',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        rules: () => [
+            // paused by a program, the mode still has the bot float and look for air (sandbox.js): so there is a roof here
+            { match: 'look at the fish', respond: use('newAction', { prompt: 'Look at the fish.' }) },
+            { match: 'Code generation started', respond: code("bot.modes.pause('self_preservation');\nbot.setControlState('jump', false);\nlog(bot, 'no fish so far');\nawait bot.waitForTicks(2000);") },
+            { match: 'newAction was (stopped because you are in danger|interrupted by self_preservation)[^]*no fish so far', respond: 'I need to breathe.' },
+        ],
+        run: async ({ agent, command, at, fill, readLog }) => {
+            await fill(4, 0, 4, 10, 5, 10, 'glass');
+            await fill(5, 0, 5, 9, 5, 9, 'water');
+            await fill(5, 6, 5, 9, 6, 9, 'glass');
+            await fill(5, 6, 5, 5, 6, 5, 'air');
+            const bottom = at(7, 0, 7);
+            await command(`/tp ${agent.name} ${bottom.x + 0.5} ${bottom.y} ${bottom.z + 0.5}`);
+            agent.say('look at the fish');
+            await agent.expectOutput(/I need to breathe/, 45000);
+            await sleep(3000);
+            assert.ok(agent.state.gameplay.health >= 18, `health was ${agent.state.gameplay.health}`);
+            assert.ok(!/Agent died|Restarting agent|exited with code/.test(readLog()), 'it died or restarted');
+        }
+    },
+    {
         name: 'gives up on a goal it can not reach instead of hanging',
         gamemode: 'survival',
         run: async ({ agent, fill, at }) => {
@@ -608,6 +1041,255 @@ export const tests = [
             const before = moves();
             await sleep(20000);
             assert.ok(moves() - before <= 3, `they made ${moves() - before} more moves in twenty seconds, ${moves()} in all`);
+        }
+    },
+    {
+        name: 'program: one that hangs is stopped in seconds with the line, and the next one runs',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'open the vault', respond: use('newAction', { prompt: 'Open the vault.' }) },
+            { match: 'try the other way', respond: use('newAction', { prompt: 'The other way.' }) },
+            { match: 'Code generation started', respond: [
+                code(`log(bot, 'at the vault');\nawait new Promise(resolve => bot.once('vault_open', resolve));\nlog(bot, 'in');`),
+                code(`await skills.wait(bot, 100);\nlog(bot, 'the other way worked');`),
+            ] },
+            { match: 'YOUR PROGRAM WAS STOPPED[\\s\\S]*line 2: await new Promise', respond: 'It hung on line 2.' },
+            { match: 'the other way worked', respond: 'That did it.' },
+        ],
+        run: async ({ agent, readLog }) => {
+            const began = Date.now();
+            agent.say('open the vault');
+            await agent.expectOutput(/It hung on line 2/, 40000);
+            const took = (Date.now() - began) / 1000;
+            assert.ok(took > 19 && took < 32, `stopped after ${took.toFixed(1)} s`);
+            await agent.untilIdle();
+            agent.say('try the other way');
+            await agent.expectOutput(/That did it/, 20000);
+            assert.ok(!/Restarting agent|exited with code/.test(readLog()), 'the agent process restarted');
+        }
+    },
+    {
+        name: 'program: slow work on one spot is not taken for a stall',
+        gamemode: 'survival',
+        rules: ({ at }) => [
+            { match: 'do the slow work', respond: use('newAction', { prompt: 'Break the iron block by hand, then smelt.' }) },
+            // an iron block takes a bare hand 25 s, and three items take a furnace 30 s
+            { match: 'Code generation started', respond: code(`const pos = new Vec3(${xyz(at(3, 0, 2))});\nawait bot.dig(bot.blockAt(pos));\nlog(bot, 'broken: ' + (bot.blockAt(pos).name === 'air'));\nlog(bot, 'smelted: ' + await skills.smeltItem(bot, 'raw_iron', 3));`) },
+            { match: 'broken: true[\\s\\S]*smelted: true', respond: 'All done, slowly.' },
+            { match: 'YOUR PROGRAM WAS STOPPED', respond: 'It was cut short.' },
+        ],
+        run: async ({ agent, fill, command, at }) => {
+            await fill(3, 0, 2, 3, 0, 2, 'iron_block');
+            const furnace = at(2, 0, 4);
+            await command(`/setblock ${furnace.x} ${furnace.y} ${furnace.z} furnace`);
+            await command(`/give ${agent.name} raw_iron 3`);
+            await command(`/give ${agent.name} coal 1`);
+            await sleep(500);
+            agent.say('do the slow work');
+            assert.match(await agent.expectOutput(/All done, slowly|cut short/, 90000), /All done/);
+        }
+    },
+    {
+        name: 'senses: tells the model its facing, wear, air, and what hurt it from where',
+        gamemode: 'survival',
+        run: async ({ agent, command, at, fill, teleport }) => {
+            await command(`/give ${agent.name} iron_pickaxe[damage=240]`);
+            await command(`/summon zombie ${at(7, 0, 11).x + 0.5} ${at(7, 0, 11).y} ${at(7, 0, 11).z + 0.5} {NoAI:1b,PersistenceRequired:1b,Tags:["senses"],equipment:{head:{id:"stone",count:1}}}`);
+            const stand = () => command(`/tp ${agent.name} ${at(7, 0, 7).x + 0.5} ${at(7, 0, 7).y} ${at(7, 0, 7).z + 0.5} 90 0`); // 90 is west
+            await stand();
+            await sleep(500);
+            await command(`/damage ${agent.name} 5 minecraft:mob_attack by @e[tag=senses,limit=1]`);
+            await sleep(700);
+            await command(`/damage ${agent.name} 2 minecraft:cactus`);
+            await stand(); // the blow threw it back
+            await sleep(500);
+            const stats = await ask(agent, 'stats');
+            assert.match(stats, /facing west/);
+            assert.match(stats, /Hurt: lost [\d.]+ health to a cactus \d s ago; lost [\d.]+ health to zombie \(id \d+\) \d s ago, now 4 away left \(south\)/);
+            assert.match(await ask(agent, 'inventory'), /iron_pickaxe: 1 \(uses left: 10\)/);
+            assert.match(await ask(agent, 'entities'), /1 zombie\(s\), HOSTILE: id \d+ at .*, 4 away, left \(south\)/);
+            await fill(5, 0, 9, 9, 3, 9, 'stone');
+            await sleep(300);
+            assert.match(await ask(agent, 'entities'), /1 zombie\(s\), HOSTILE: .*left \(south\), behind blocks/);
+            // in a pool five deep, its feet on the bottom
+            await fill(4, 0, 4, 10, 5, 10, 'stone');
+            await fill(5, 1, 5, 9, 5, 9, 'water');
+            await teleport(7, 1, 7, agent.name);
+            await sleep(4000);
+            const wet = await ask(agent, 'stats');
+            assert.match(wet, /Air: 1\d \/ 20, HEAD UNDER WATER, you drown in about 1\d s, air 4 above your head/, wet);
+        }
+    },
+    {
+        name: 'senses: sees the dragon and a crystal from far off',
+        run: async ({ agent, command, at }) => {
+            const home = at(2, 0, 2);
+            try {
+                await command(`/summon ender_dragon ${home.x + 60} ${home.y + 5} ${home.z} {NoAI:1b,Tags:["senses"],Health:142f,DragonPhase:5}`);
+                await command(`/summon end_crystal ${home.x} ${home.y + 20} ${home.z + 45} {Tags:["senses"]}`);
+                await sleep(1500);
+                const entities = await ask(agent, 'entities');
+                // in the End there are others too, so these two are known by their place
+                assert.match(entities, new RegExp(`ender_dragon\\(s\\), HOSTILE: .*id \\d+, 142 / 200 health, PERCHED at \\(${home.x + 60}, ${home.y + 5}, ${home.z}\\), 60 away, [a-z-]+ \\(east\\), 5 up`));
+                assert.match(entities, new RegExp(`end_crystal\\(s\\): .*id \\d+ at \\(${home.x}, ${home.y + 20}, ${home.z + 45}\\), 49 away, [a-z-]+ \\(south\\), 20 up`));
+            } finally {
+                await command('/kill @e[tag=senses]');
+            }
+        }
+    },
+    {
+        name: 'senses: the first prompt after a death is about the new body',
+        gamemode: 'survival',
+        rules: () => [
+            { match: 'are you there', respond: 'Here.' },
+            { match: 'You died:', respond: 'I am back.' },
+        ],
+        run: async ({ bot, agent, command, at, fill, teleport }) => {
+            // other suites on the same server have it on, and get it back as it was
+            let kept = 'true';
+            const heard = (message) => { kept = message.match(/keepInventory.*\b(true|false)\b/)?.[1] ?? kept; };
+            bot.on('messagestr', heard);
+            await command('/gamerule keepInventory');
+            await sleep(300);
+            bot.removeListener('messagestr', heard);
+            await command('/gamerule keepInventory false');
+            try {
+                await command(`/give ${agent.name} dirt 7`);
+                // short of air and with an effect, which the new body has not
+                await fill(5, 0, 5, 9, 4, 9, 'stone');
+                await fill(6, 1, 6, 8, 4, 8, 'water');
+                await teleport(7, 1, 7, agent.name);
+                await command(`/effect give ${agent.name} slowness 600 1`);
+                await sleep(3000);
+                const before = await ask(agent, 'stats');
+                assert.match(before, /Air: 1\d \/ 20, HEAD UNDER WATER/, before);
+                assert.match(before, /Effects: Slowness 2\n/, before);
+                agent.say('are you there');
+                await agent.expectOutput(/Here\./);
+                await command(`/kill ${agent.name}`);
+                await agent.expectOutput(/I am back\./, 15000);
+                const { system_prompt } = await new Promise(resolve => agent.socket.emit('get-history', agent.name, { system_prompt: true }, resolve));
+                const told = system_prompt.match(/STATS[\s\S]*?Biome/)[0];
+                assert.match(told, /Health: [1-9]/, told);
+                assert.doesNotMatch(told, /- (Air|Effects|Hurt):/, told);
+                assert.ok(!told.includes(`y: ${at(7, 1, 7).y}.`), `it still stands where it died: ${told}`);
+                assert.doesNotMatch(system_prompt, /- dirt: 7/);
+            } finally {
+                await command(`/gamerule keepInventory ${kept}`);
+            }
+        }
+    },
+    {
+        // the live run's third death (2026-12-24, at 62.7, 21.6, -52.5). From its log: a shaft one block wide that
+        // stands on the bot's own cobblestone and flooded while the bot was at the bottom of it, a ledge beside it
+        // three blocks up, no air anywhere, and a roof the bot floated up against. It swam up, down to where it had
+        // last had air, up again, and drowned. What is made up: how thick the roof is, and that the ledge is one block
+        name: 'does not drown in a shaft that flooded under a roof',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        run: async (context) => {
+            const { agent, command, fill, teleport } = context;
+            await fill(6, 0, 6, 12, 7, 12, 'stone');
+            await fill(9, 0, 9, 9, 5, 9, 'air');
+            await command(`/give ${agent.name} diamond_pickaxe`);
+            await command(`/give ${agent.name} cobblestone 16`);
+            await teleport(9, 0, 9, agent.name);
+            await sleep(1500); // it sees that it has air here
+            await fill(9, 0, 9, 9, 5, 9, 'water');
+            await fill(10, 3, 9, 10, 5, 9, 'water');
+            await breathes(context);
+        }
+    },
+    {
+        // nothing to stand on: the roof is dug floating, which takes stone and a diamond pickaxe over seven seconds
+        name: 'does not drown under a roof with nothing to put under its feet',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        run: async (context) => {
+            const { agent, command, fill, teleport } = context;
+            await fill(6, 0, 6, 12, 7, 12, 'stone');
+            await fill(9, 0, 9, 9, 5, 9, 'air');
+            await command(`/give ${agent.name} diamond_pickaxe`);
+            await teleport(9, 0, 9, agent.name);
+            await sleep(1500);
+            await fill(9, 0, 9, 9, 5, 9, 'water');
+            await breathes(context);
+        }
+    },
+    {
+        // no hole in this roof ever has air in it: there is a pool over it, and the way is through that
+        name: 'does not drown under a roof with water over it',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        run: async (context) => {
+            const { agent, command, fill, teleport } = context;
+            await fill(6, 0, 6, 12, 6, 12, 'stone');
+            await fill(9, 0, 9, 9, 3, 9, 'air');
+            await fill(8, 5, 8, 10, 6, 10, 'water');
+            await command(`/give ${agent.name} diamond_pickaxe`);
+            await command(`/give ${agent.name} cobblestone 16`);
+            await teleport(9, 0, 9, agent.name);
+            await sleep(1500);
+            await fill(9, 0, 9, 9, 3, 9, 'water');
+            await breathes(context);
+        }
+    },
+    // Creepers with aggression off, as the live run had it. Its second death (2026-12-24, at 105, 90, -50): it dug ore
+    // with a shield in its off hand, a creeper came up and blew up, and no reflex had answered it
+    {
+        name: 'holds its shield to a creeper and goes on digging',
+        gamemode: 'survival',
+        modes: ['self_preservation', 'self_defense'],
+        run: (context) => creeperComes(context, { shield: true, least: 18, after: async ({ agent, at, bot }) => {
+            // (15 seconds were not enough in one run of five, nobody knows why: where it was and what was left is told)
+            const track = [];
+            const look = setInterval(() => track.push(`${bot.players[agent.name]?.entity?.position.minus(at(0, 0, 0)).toString()} ${[0, 1].map(y => bot.blockAt(at(1, y, 2))?.name)}`), 1000);
+            try {
+                await waitFor(() => agent.inventory.obsidian > 0, 15000, 'the obsidian to be dug all the same');
+            } catch (err) {
+                const drops = Object.values(bot.entities).filter(entity => entity.name === 'item').map(entity => entity.position.minus(at(0, 0, 0)).toString());
+                throw new Error(`${err.message}. ${track.join(' | ')} | items: ${drops.join(' ')}`);
+            } finally {
+                clearInterval(look);
+            }
+        } }),
+    },
+    {
+        name: 'leaves its digging for a creeper when it has no shield',
+        gamemode: 'survival',
+        modes: ['self_preservation', 'self_defense'],
+        run: (context) => creeperComes(context, { shield: false, least: 15 }),
+    },
+    {
+        name: 'covers itself from a creeper over the hole it is in',
+        gamemode: 'survival',
+        modes: ['self_preservation', 'self_defense'],
+        run: async (context) => {
+            const { agent, command, fill, teleport } = context;
+            // two deep: a creeper on the edge is within the 3 blocks it lights its fuse at
+            await fill(4, 0, 4, 12, 1, 12, 'stone');
+            await fill(8, 0, 8, 8, 1, 8, 'air');
+            await command(`/give ${agent.name} cobblestone 16`);
+            await teleport(8, 0, 8, agent.name);
+            await sleep(1000);
+            await creeperComes(context, { at: [9, 2, 8], digs: false, least: 16 });
+        }
+    },
+    {
+        name: 'gets out of lava and puts itself out',
+        gamemode: 'survival',
+        modes: ['self_preservation'],
+        run: async ({ agent, command, at, fill, teleport, bot }) => {
+            await fill(4, 0, 4, 10, 0, 10, 'stone');
+            await fill(6, 0, 6, 8, 0, 8, 'lava');
+            await command(`/give ${agent.name} water_bucket`);
+            await teleport(7, 0, 7, agent.name);
+            const inLava = () => bot.blockAt(bot.players[agent.name].entity.position)?.name === 'lava';
+            await waitFor(() => bot.players[agent.name]?.entity && !inLava(), 5000, 'the agent to get out of the lava');
+            // bit 0 of an entity's first metadata value: it is on fire
+            await waitFor(() => !((bot.players[agent.name]?.entity?.metadata?.[0] ?? 0) & 1), 10000, 'the fire to be out');
+            const seen = bot.players[agent.name]?.entity;
+            assert.ok(seen.metadata?.[9] > 0 && seen.position.distanceTo(at(7, 1, 7)) < 12, `it burned to death: health ${seen.metadata?.[9]}`);
         }
     },
 ];

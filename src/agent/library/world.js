@@ -1,6 +1,7 @@
 import pf from 'mineflayer-pathfinder';
 import Vec3 from 'vec3';
 import * as mc from '../../utils/mcdata.js';
+import { findSeenBlocks, isKnown } from './sight.js';
 
 
 export function getNearestFreeSpace(bot, size=1, distance=8) {
@@ -13,7 +14,7 @@ export function getNearestFreeSpace(bot, size=1, distance=8) {
      * @example
      * let position = world.getNearestFreeSpace(bot, 1, 8);
      **/
-    let empty_pos = bot.findBlocks({
+    let empty_pos = findSeenBlocks(bot, {
         matching: (block) => {
             return block && block.name == 'air';
         },
@@ -54,6 +55,7 @@ export function getBlockAtPosition(bot, x=0, y=0, z=0) {
      **/
     let block = bot.blockAt(bot.entity.position.offset(x, y, z));
     if (!block) block = {name: 'air'};
+    else if (!isKnown(bot, block.position)) block = {name: 'unknown', position: block.position, boundingBox: 'unknown'};
        
     return block;
 }
@@ -101,8 +103,9 @@ export function scanBlocks(bot, x1, y1, z1, x2, y2, z2) {
             const row = [];
             for (let x = min_x; x <= max_x; x++) {
                 const block = bot.blockAt(Vec3(x, y, z));
-                const name = block ? block.name : 'unloaded';
-                const state = block ? withState(block) : 'unloaded';
+                const hidden = block && !isKnown(bot, block.position);
+                const name = hidden ? 'hidden' : block ? block.name : 'unloaded';
+                const state = hidden || !block ? name : withState(block);
                 counts[name] = (counts[name] || 0) + 1;
                 state_counts[state] = (state_counts[state] || 0) + 1;
                 row.push({ name, state });
@@ -112,12 +115,13 @@ export function scanBlocks(bot, x1, y1, z1, x2, y2, z2) {
         layers.push(rows);
     }
 
-    const sorted = (tally) => Object.keys(tally).filter(key => key !== 'air' && key !== 'unloaded').sort((a, b) => tally[b] - tally[a]);
+    const sorted = (tally) => Object.keys(tally).filter(key => key !== 'air' && key !== 'unloaded' && key !== 'hidden').sort((a, b) => tally[b] - tally[a]);
     const names = sorted(counts);
     let res = `Blocks from (${min_x}, ${min_y}, ${min_z}) to (${max_x}, ${max_y}, ${max_z}):`;
     for (const name of names) res += `\n- ${name}: ${counts[name]}`;
     if (counts['air']) res += `\n- air: ${counts['air']}`;
     if (counts['unloaded']) res += `\n- unloaded (too far away to read): ${counts['unloaded']}`;
+    if (counts['hidden']) res += `\n- hidden (not in sight, never seen): ${counts['hidden']}`;
     if (names.length === 0 || volume > max_map_blocks || names.length > symbols.length) {
         if (names.length > 0) res += `\nNo map, the region is too ${volume > max_map_blocks ? 'large' : 'varied'}. Scan a smaller box for one.`;
         return res;
@@ -126,9 +130,9 @@ export function scanBlocks(bot, x1, y1, z1, x2, y2, z2) {
     // one symbol per block state if there are enough symbols, otherwise one per block type
     const use_states = sorted(state_counts).length <= symbols.length;
     const keys = use_states ? sorted(state_counts) : names;
-    const symbol_of = { air: '.', unloaded: '?' };
+    const symbol_of = { air: '.', unloaded: '?', hidden: '#' };
     keys.forEach((key, i) => symbol_of[key] = symbols[i]);
-    res += `\nMap legend: .=air${counts['unloaded'] ? ' ?=unloaded' : ''} ` + keys.map(key => `${symbol_of[key]}=${key}`).join(' ');
+    res += `\nMap legend: .=air${counts['unloaded'] ? ' ?=unloaded' : ''}${counts['hidden'] ? ' #=hidden' : ''} ` + keys.map(key => `${symbol_of[key]}=${key}`).join(' ');
     res += `\nEach layer is seen from above. Columns are x=${min_x} to ${max_x} (west to east), rows are z=${min_z} to ${max_z} (north to south).`;
     let prev_map = null;
     let prev_y = null;
@@ -190,6 +194,7 @@ export function getFirstBlockAboveHead(bot, ignore_types=null, distance=32) {
     for (let i = 0; i < distance; i++) {
         let block = bot.blockAt(bot.entity.position.offset(0, i+2, 0));
         if (!block) block = {name: 'air'};
+        else if (!isKnown(bot, block.position)) return 'unknown, out of sight';
         // Ignore and continue
         if (ignore_blocks.includes(block.name)) continue;
         // Defaults to any block
@@ -209,7 +214,7 @@ export function getNearestBlocks(bot, block_types=null, distance=8, count=10000)
      * Get a list of the nearest blocks of the given types.
      * @param {Bot} bot - The bot to get the nearest block for.
      * @param {string[]} block_types - The names of the blocks to search for.
-     * @param {number} distance - The maximum distance to search, default 16.
+     * @param {number} distance - The maximum distance to search, default 8.
      * @param {number} count - The maximum number of blocks to find, default 10000.
      * @returns {Block[]} - The nearest blocks of the given type.
      * @example
@@ -235,13 +240,13 @@ export function getNearestBlocksWhere(bot, predicate, distance=8, count=10000) {
      * Get a list of the nearest blocks that satisfy the given predicate.
      * @param {Bot} bot - The bot to get the nearest blocks for.
      * @param {function} predicate - The predicate to filter the blocks.
-     * @param {number} distance - The maximum distance to search, default 16.
+     * @param {number} distance - The maximum distance to search, default 8.
      * @param {number} count - The maximum number of blocks to find, default 10000.
      * @returns {Block[]} - The nearest blocks that satisfy the given predicate.
      * @example
      * let waterBlocks = world.getNearestBlocksWhere(bot, block => block.name === 'water', 16, 10);
      **/
-    let positions = bot.findBlocks({matching: predicate, maxDistance: distance, count: count});
+    let positions = findSeenBlocks(bot, {matching: predicate, maxDistance: distance, count: count});
     let blocks = positions.map(position => bot.blockAt(position));
     return blocks;
 }
@@ -265,11 +270,18 @@ export function getNearestBlock(bot, block_type, distance=16) {
 }
 
 
+/** Whether the server has said that a creature's health is gone. Its body is there for a second after. */
+function isDead(bot, entity) {
+    const at = bot.registry?.entitiesByName?.[entity.name]?.metadataKeys?.indexOf('health') ?? -1;
+    return at >= 0 && typeof entity.metadata?.[at] === 'number' && entity.metadata[at] <= 0;
+}
+
 export function getNearbyEntities(bot, maxDistance=16) {
     let entities = [];
     for (const entity of Object.values(bot.entities)) {
         const distance = entity.position.distanceTo(bot.entity.position);
         if (distance > maxDistance) continue;
+        if (isDead(bot, entity)) continue; // it falls over for a second yet
         entities.push({ entity: entity, distance: distance });
     }
     entities.sort((a, b) => a.distance - b.distance);
@@ -291,7 +303,7 @@ export function getNearbyPlayers(bot, maxDistance) {
     for (const entity of Object.values(bot.entities)) {
         const distance = entity.position.distanceTo(bot.entity.position);
         if (distance > maxDistance) continue;
-        if (entity.type == 'player' && entity.username != bot.username) {
+        if (entity.type == 'player' && entity.username != bot.username && entity.username != 'Camera') {
             players.push({ entity: entity, distance: distance });
         } 
     }

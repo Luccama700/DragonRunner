@@ -4,7 +4,9 @@
 import assert from 'node:assert/strict';
 import * as skills from '../../src/agent/library/skills.js';
 import * as world from '../../src/agent/library/world.js';
-import { SITE_SIZE, sleep, waitFor } from './site.js';
+import pf from 'mineflayer-pathfinder';
+import { SITE_SIZE, Vec3, sleep, waitFor } from './site.js';
+import { watchFurnaces, furnacesAtWork, setFurnace } from '../../src/agent/library/smelting.js';
 
 /**
  * Interrupts a running skill the way the agent does, again every 300 ms like ActionManager.stop,
@@ -88,6 +90,152 @@ export const tests = [
             const pos = at(3, 0, 1);
             assert.equal(await skills.placeBlock(bot, 'oak_planks', pos.x, pos.y, pos.z), true, bot.output);
             await expectBlock(3, 0, 1, 'oak_planks');
+        }
+    },
+    {
+        name: 'pickupNearbyItems by hand picks up what lies around, one after another',
+        run: async ({ bot, at, command, gamemode, count }) => {
+            await gamemode('survival');
+            for (const [x, z] of [[5, 2], [8, 5], [5, 7]]) {
+                const p = at(x, 0, z);
+                await command(`/summon item ${p.x} ${p.y} ${p.z} {Item:{id:"minecraft:emerald",count:1},Motion:[0.0,0.0,0.0]}`);
+            }
+            await sleep(700);
+            await skills.pickupNearbyItems(bot);
+            assert.equal(count('emerald'), 3, bot.output);
+        }
+    },
+    {
+        name: 'smelting in a sealed cell puts the furnace in the wall, and leaves no hole',
+        run: async ({ bot, at, fill, teleport, gamemode, give, block, count }) => {
+            await fill(5, 0, 5, 9, 4, 9, 'cobblestone');
+            await fill(7, 1, 7, 7, 2, 7, 'air');
+            await teleport(7, 1, 7);
+            await gamemode('survival');
+            for (const [item, n] of [['stone_pickaxe', 1], ['furnace', 1], ['raw_iron', 1], ['coal', 1]]) await give(item, n);
+            assert.equal(skills.isSheltered(bot), true);
+            assert.equal(await skills.startSmelting(bot, 'raw_iron', 1), true, bot.output);
+            await sleep(300);
+            assert.equal(skills.isSheltered(bot), true, `the cell is open: ${bot.output}`);
+            const [job] = furnacesAtWork(bot);
+            assert.equal(bot.blockAt(at(0, 0, 0).offset(job.x - at(0, 0, 0).x, job.y - at(0, 0, 0).y, job.z - at(0, 0, 0).z)).name, 'furnace');
+            await sleep(10000);
+            assert.equal(await skills.collectSmelted(bot), true, bot.output);
+            assert.equal(count('iron_ingot'), 1);
+            assert.equal(skills.isSheltered(bot), true, 'the furnace stays in the wall');
+            assert.equal(block(7, 1, 7).name, 'air');
+        }
+    },
+    {
+        name: 'smelting beside a crafting table puts the furnace down, and does not open the table',
+        run: async ({ bot, fill, teleport, gamemode, give }) => {
+            await fill(9, 0, 7, 9, 0, 7, 'crafting_table');
+            await fill(10, 0, 7, 10, 1, 7, 'stone');
+            await teleport(7, 0, 7);
+            await gamemode('survival');
+            await give('furnace', 1);
+            const start = Date.now();
+            const set = await setFurnace(bot);
+            assert.equal(set?.block.name, 'furnace', bot.output);
+            assert.equal(bot.currentWindow, null);
+            assert.ok(Date.now() - start < 3000, `it took ${Date.now() - start} ms`);
+        }
+    },
+    {
+        name: 'smelting on top of a pillar, with no floor within reach, still finds a place for the furnace',
+        run: async ({ bot, fill, teleport, gamemode, give }) => {
+            await fill(7, 0, 7, 7, 3, 7, 'cobblestone');
+            await teleport(7, 4, 7);
+            await gamemode('survival');
+            await give('furnace', 1);
+            // from four up no path leads down: it says so, and does not throw
+            if (!await setFurnace(bot)) assert.match(bot.output, /Could not place the furnace/);
+            await fill(7, 2, 7, 7, 3, 7, 'air');
+            await teleport(7, 2, 7);
+            await gamemode('survival');
+            await give('furnace', 1);
+            const set = await setFurnace(bot);
+            assert.equal(set?.block.name, 'furnace', bot.output);
+        }
+    },
+    {
+        name: 'smelting with a full inventory leaves the ingots in the furnace until there is room',
+        run: async ({ bot, fill, teleport, gamemode, give, command, count }) => {
+            await fill(9, 0, 7, 9, 0, 7, 'furnace');
+            await teleport(7, 0, 7);
+            await gamemode('survival');
+            await give('raw_iron', 2);
+            await give('coal', 1);
+            assert.equal(await skills.startSmelting(bot, 'raw_iron', 2), true, bot.output);
+            await command('/give @s wooden_sword 36');
+            await waitFor(() => bot.inventory.emptySlotCount() === 0, 3000, 'a full inventory');
+            await sleep(20000);
+            bot.output = '';
+            assert.equal(await skills.collectSmelted(bot), false);
+            assert.match(bot.output, /no room in your inventory for 2 iron_ingot/);
+            assert.ok(!bot.nearestEntity(e => e.name === 'item' && /iron/.test(e.getDroppedItem?.()?.name ?? '')), 'the ingots lie on the ground');
+            await command('/clear @s wooden_sword');
+            await waitFor(() => bot.inventory.emptySlotCount() > 0, 3000, 'room');
+            assert.equal(await skills.collectSmelted(bot), true, bot.output);
+            assert.equal(count('iron_ingot'), 2);
+        }
+    },
+    {
+        name: 'smelting in a blast furnace and a smoker takes half the time',
+        run: async ({ bot, fill, teleport, gamemode, give, block, count }) => {
+            await fill(9, 0, 7, 9, 0, 7, 'blast_furnace');
+            await fill(5, 0, 7, 5, 0, 7, 'smoker');
+            await teleport(7, 0, 7);
+            await gamemode('survival');
+            await give('raw_iron', 2);
+            await give('beef', 2);
+            await give('oak_planks', 4);
+            const listening = bot._client.listenerCount('craft_progress_bar');
+            assert.equal(await skills.startSmelting(bot, 'raw_iron', 2), true, bot.output);
+            assert.equal(await skills.startSmelting(bot, 'beef', 2), true, bot.output);
+            assert.equal(bot._client.listenerCount('craft_progress_bar'), listening, 'something still listens to a closed furnace');
+            assert.equal(count('oak_planks'), 0, 'two planks for two items, as in a plain furnace');
+            assert.equal(block(9, 0, 7).getProperties().lit, true);
+            await sleep(11500);
+            const start = Date.now();
+            assert.equal(await skills.collectSmelted(bot), true, bot.output);
+            assert.ok(Date.now() - start < 6000, `it stood there for ${Date.now() - start} ms`);
+            assert.equal(count('iron_ingot'), 2, bot.output);
+            assert.equal(count('cooked_beef'), 2, bot.output);
+        }
+    },
+    {
+        name: 'smelting stands still while the bot is far away, goes on when it is back, and a furnace that is gone is told of',
+        run: async ({ bot, at, fill, teleport, give, command }) => {
+            const told = [];
+            watchFurnaces(bot, { tell: (message) => { told.push(message); return true; } });
+            try {
+                await fill(9, 0, 7, 9, 0, 7, 'furnace');
+                await fill(5, 0, 7, 5, 0, 7, 'furnace');
+                await teleport(7, 0, 7);
+                await command('/clear');
+                await give('raw_iron', 3);
+                await give('coal', 2);
+                assert.equal(await skills.startSmelting(bot, 'raw_iron', 2, 1, bot.blockAt(at(9, 0, 7))), true, bot.output);
+                assert.equal(await skills.startSmelting(bot, 'raw_iron', 1, 1, bot.blockAt(at(5, 0, 7))), true, bot.output);
+                await fill(5, 0, 7, 5, 0, 7, 'air');
+                await waitFor(() => /no longer there/.test(told.join('\n')), 9000, 'word of the furnace that is gone');
+                const away = at(7, 0, 7);
+                await command(`/tp @s ${away.x + 400} ${away.y + 20} ${away.z}`);
+                await waitFor(() => /too far from the furnace/.test(told.join('\n')), 12000, 'word of the furnace that stands still');
+                await sleep(6000);
+                const [{ ticks }] = furnacesAtWork(bot);
+                await teleport(7, 0, 7);
+                assert.ok(ticks > 100, `${ticks} ticks left`);
+                await waitFor(() => /2 iron_ingot done/.test(told.join('\n')), ticks * 50 + 8000, 'word that it is done');
+                assert.notEqual(bot.blockAt(at(9, 0, 7)).getProperties().lit === true && furnacesAtWork(bot)[0].ticks > 0, true);
+                const start = Date.now();
+                assert.equal(await skills.collectSmelted(bot), true, bot.output);
+                assert.ok(Date.now() - start < 6000, `told ${Date.now() - start} ms too early`);
+                assert.match(bot.output, /Collected 2 iron_ingot/);
+            } finally {
+                watchFurnaces(bot).tell = null;
+            }
         }
     },
     {
@@ -206,6 +354,55 @@ export const tests = [
             assert.equal(await skills.collectBlock(bot, 'iron_ore', 1), false);
             assert.match(bot.output, /Don't have right tools/);
             assert.equal(block(5, 0, 5).name, 'iron_ore');
+        }
+    },
+    {
+        // with an endless tool search this one never ends, and takes the process down with it: out of memory
+        name: 'collectBlock in survival ends with what it has when the pickaxe breaks on the way to an ore',
+        run: async ({ bot, fill, teleport, gamemode, command, count, block }) => {
+            // one ore in the open, one in a closed room behind a wall that has to be dug through. the pickaxe
+            // lasts for the first ore and one block of the wall
+            await fill(5, 0, 5, 5, 0, 5, 'iron_ore');
+            await fill(8, 0, 3, 13, 2, 7, 'stone');
+            await fill(9, 0, 4, 12, 1, 6, 'air');
+            await fill(8, 1, 5, 8, 1, 5, 'air'); // a hole to see it through: an ore out of sight is not gone for
+            await fill(12, 0, 5, 12, 0, 5, 'iron_ore');
+            await teleport(3, 0, 5);
+            await gamemode('survival');
+            await command('/give @s stone_pickaxe[damage=129]');
+            await waitFor(() => count('stone_pickaxe') === 1, 3000, 'the pickaxe');
+            assert.equal(await skills.collectBlock(bot, 'iron_ore', 2), true, bot.output);
+            assert.equal(count('stone_pickaxe'), 0, 'the pickaxe should have broken');
+            assert.equal(count('raw_iron'), 1, bot.output);
+            assert.match(bot.output, /Don't have right tools|broke/);
+            assert.match(bot.output, /Collected 1 iron_ore/);
+            assert.equal(block(12, 0, 5).name, 'iron_ore');
+        }
+    },
+    {
+        name: 'findRoute gives a way through rock and round lava that can be dug and walked, in survival',
+        run: async ({ bot, fill, teleport, gamemode, give, at, site }) => {
+            await fill(4, 0, 0, 12, 5, 14, 'stone');
+            await fill(8, 0, 4, 8, 3, 10, 'lava');
+            await teleport(2, 0, 7);
+            await gamemode('survival');
+            await give('iron_pickaxe');
+            await give('cobblestone', 16);
+            const goal = at(14, 0, 7);
+            // inside the wall only: round the outside of it there is nothing to stand on
+            const route = await skills.findRoute(bot, goal.x, goal.y, goal.z, { avoid: [{ x1: site.x + 3, y1: site.y, z1: site.z - 5, x2: site.x + 13, y2: site.y + 8, z2: site.z - 1 },
+                { x1: site.x + 3, y1: site.y, z1: site.z + 15, x2: site.x + 13, y2: site.y + 8, z2: site.z + 20 }, { x1: site.x + 3, y1: site.y + 5, z1: site.z, x2: site.x + 13, y2: site.y + 9, z2: site.z + 14 }] });
+            assert.equal(route.status, 'found', bot.output);
+            assert.ok(route.digs >= 14, `${route.digs} digs`);
+            for (const step of route.steps) {
+                for (const b of step.dig) {
+                    assert.equal(bot.blockAt(new Vec3(b.x, b.y, b.z)).name, b.name);
+                    assert.equal(await skills.breakBlockAt(bot, b.x, b.y, b.z), true, bot.output);
+                }
+                await bot.pathfinder.goto(new pf.goals.GoalBlock(step.x, step.y, step.z));
+            }
+            assert.ok(bot.entity.position.floored().equals(goal), `ended at ${bot.entity.position}`);
+            assert.equal(bot.health, 20, 'something hurt the bot on the way');
         }
     },
     {
@@ -403,6 +600,86 @@ export const tests = [
             } finally {
                 await gamemode('creative');
             }
+        }
+    },
+    {
+        name: 'pace: a table is put down and taken along in a tunnel one wide',
+        run: async ({ bot, gamemode, give, fill, teleport, count }) => {
+            await gamemode('survival');
+            await fill(1, 0, 1, 9, 5, 9, 'stone');
+            await fill(3, 1, 5, 6, 2, 5, 'air');
+            await teleport(4, 1, 5);
+            await give('crafting_table'); await give('stone_pickaxe'); await give('iron_ingot', 3);
+            assert.equal(await skills.craftRecipe(bot, 'bucket', 1), true, bot.output);
+            assert.equal(count('crafting_table'), 1, `the table is in the bag again. ${bot.output}`);
+        }
+    },
+    {
+        name: 'pace: a stone pickaxe is made in a tunnel out of what is carried',
+        run: async ({ bot, gamemode, give, fill, teleport, count }) => {
+            await gamemode('survival');
+            await fill(1, 0, 1, 9, 5, 9, 'netherrack');
+            await fill(3, 1, 5, 6, 2, 5, 'air');
+            await teleport(4, 1, 5);
+            assert.equal(await skills.makeStonePickaxe(bot), false, 'nothing to make it of');
+            await give('crafting_table'); await give('diamond_pickaxe'); await give('blackstone', 3); await give('stick', 2);
+            assert.equal(await skills.makeStonePickaxe(bot), true, bot.output);
+            assert.deepEqual([count('stone_pickaxe'), count('crafting_table')], [1, 1], bot.output);
+        }
+    },
+    {
+        name: 'pace: a block goes into the cell to the west or north that the bot stands half in',
+        run: async ({ bot, gamemode, give, command, at, block }) => {
+            await gamemode('survival');
+            await give('cobblestone', 4);
+            for (const [dx, dz, x, z] of [[0.1, 0.5, 6, 7], [0.5, 0.1, 7, 6]]) {
+                const stand = at(7, 0, 7), cell = at(x, 0, z);
+                await command(`/tp @s ${stand.x + dx} ${stand.y} ${stand.z + dz}`);
+                await sleep(300);
+                assert.equal(await skills.placeBlock(bot, 'cobblestone', cell.x, cell.y, cell.z), true, bot.output);
+                assert.equal(block(x, 0, z).name, 'cobblestone', bot.output);
+            }
+        }
+    },
+    {
+        name: 'pace: a bed a little before the night is waited for, and by day it takes the respawn point',
+        run: async ({ bot, gamemode, command, at }) => {
+            const foot = at(7, 0, 7);
+            await command(`/setblock ${foot.x} ${foot.y} ${foot.z} white_bed[part=foot,facing=south]`);
+            await command(`/setblock ${foot.x} ${foot.y} ${foot.z + 1} white_bed[part=head,facing=south]`);
+            await gamemode('survival');
+            await command('/gamerule doDaylightCycle true');
+            await command('/time set 3000');
+            await sleep(1200);
+            await skills.goToBed(bot);
+            assert.match(bot.output, /respawn point is set to this bed/);
+            bot.output = '';
+            await command('/time set 12340'); // ten seconds too early
+            await sleep(1200);
+            assert.equal(await skills.goToBed(bot), true, bot.output);
+            assert.match(bot.output, /it is morning/);
+            await command('/time set 6000');
+        }
+    },
+    {
+        name: 'pace: collectBlocks leaves the walls of its own sealed tunnel',
+        run: async ({ bot, gamemode, give, fill, teleport, count, at, block }) => {
+            await gamemode('survival');
+            await fill(2, 1, 6, 12, 4, 8, 'netherrack'); // a beam as thick as the tunnel with its walls, and nothing else about
+            await fill(3, 2, 7, 3, 3, 7, 'air');
+            for (const [y, z] of [[1, 6], [1, 8], [4, 6], [4, 8]]) await fill(2, y, z, 12, y, z, 'air'); // its edges are no walls of the tunnel
+            await fill(11, 1, 6, 12, 4, 8, 'air');
+            await give('iron_pickaxe'); await give('cobblestone', 32);
+            await teleport(3, 2, 7);
+            const end = at(9, 2, 7);
+            await skills.digTunnel(bot, end.x, end.y, end.z, true);
+            assert.equal(block(7, 2, 7)?.name, 'air', `the tunnel is there. ${bot.output}`);
+            const open = () => [4, 5, 6, 7, 8].flatMap(x => [[x, 1, 7], [x, 4, 7], [x, 2, 6], [x, 3, 6], [x, 2, 8], [x, 3, 8]]).filter(cell => block(...cell)?.name === 'air').length;
+            assert.equal(open(), 0, 'closed to begin with');
+            const before = count('netherrack');
+            await skills.collectBlock(bot, 'netherrack', 40, null, 25);
+            assert.equal(open(), 0, `it took ${open()} walls of its own tunnel, ${count('netherrack') - before} netherrack in all. ${bot.output}`);
+            assert.match(bot.output, /your own tunnels/);
         }
     },
 ];

@@ -7,6 +7,7 @@ Three kinds, from quick to thorough. None needs a language model or an API key.
 | Unit tests | `unit/` | nothing | `npm test` |
 | In-world tests | `agent/` | a Minecraft world with cheats | `npm run test:agent` |
 | Challenges | `challenges/` | a Paper server with RCON | `npm run challenge` |
+| Evaluation | `challenges/score/` | a Paper server with RCON | [EVALUATION.md](EVALUATION.md): is this version better than that one? |
 
 ## Unit tests
 

@@ -69,8 +69,12 @@ function splitBox(from, to) {
 /** One place in the world where a course is built and an agent runs it. */
 export class Cell {
     constructor(rcon, origin, { reach = [56, 60, 56], well = [-4, 0, -4], margin = 2 } = {}) {
-        this.rcon = rcon;
+        this.dimension = 'overworld'; // where commands of this cell run: see enter()
+        this.server = rcon;
+        this.rcon = { run: (command) => rcon.run(this.dimension === 'overworld' ? command : `execute in minecraft:${this.dimension} run ${command}`), close: () => rcon.close() };
         this.origin = origin; // world position of the course's local 0,0,0
+        this.home_y = origin[1];
+        this.prepared = new Set(); // the dimensions this cell is made ready in
         this.reach = reach; // the most a course built here takes up: what is cleared after a run that was cut short
         this.well = well; // corner of the waiting well's cube. Packed cells have it over the course, not beside it
         this.margin = margin; // how far past the course box its entities are looked for when it is cleared
@@ -86,7 +90,36 @@ export class Cell {
         return this.abs([this.well[0] + 1, this.well[1] + 1, this.well[2] + 1]);
     }
 
+    /**
+     * Moves the cell to another dimension, the same x and z there, for a course with a `dimension`. What stands in
+     * the old one is cleared first. The Nether and the End end at y 256, so a cell is lower there, and still over
+     * the Nether's bedrock roof.
+     */
+    async enter(dimension) {
+        if (dimension === this.dimension) return;
+        await this.clear();
+        this.dimension = dimension;
+        this.origin = [this.origin[0], dimension === 'overworld' ? this.home_y : Math.min(this.home_y, 160), this.origin[2]];
+        if (!this.prepared.has(dimension)) await this.prepare();
+    }
+
+    /**
+     * Makes the cell ready at another place, dz blocks further on in z, in the dimension given.
+     * @returns {Cell} the place it was at, still built. Take the agent out of it, then release() and unload() it.
+     */
+    async move(dz, dimension = this.dimension) {
+        const old = new Cell(this.server, [...this.origin], { reach: this.reach, well: this.well, margin: this.margin });
+        Object.assign(old, { dimension: this.dimension, home_y: this.home_y, built_size: this.built_size, prepared: this.prepared });
+        this.built_size = null;
+        this.prepared = new Set();
+        this.dimension = dimension;
+        this.origin = [this.origin[0], dimension === 'overworld' ? this.home_y : Math.min(this.home_y, 160), this.origin[2] + dz];
+        await this.prepare();
+        return old;
+    }
+
     async prepare() {
+        this.prepared.add(this.dimension);
         const [x1, , z1] = this.abs([-6, 0, -6]);
         const [x2, , z2] = this.abs([57, 0, 57]);
         await this.rcon.run(`forceload add ${x1} ${z1} ${x2} ${z2}`);
@@ -107,15 +140,18 @@ export class Cell {
 
     async release() {
         await this.clear();
-        const [ax, ay, az] = this.abs(this.well);
-        await this.rcon.run(`fill ${ax} ${ay} ${az} ${ax + 2} ${ay + 3} ${az + 2} air`);
+        for (const dimension of this.prepared) {
+            await this.enter(dimension);
+            const [ax, ay, az] = this.abs(this.well);
+            await this.rcon.run(`fill ${ax} ${ay} ${az} ${ax + 2} ${ay + 3} ${az + 2} air`);
+        }
     }
 
     /** Lets the cell's chunks go. Done after every cell is released: packed cells share chunks. */
     async unload() {
         const [x1, , z1] = this.abs([-6, 0, -6]);
         const [x2, , z2] = this.abs([57, 0, 57]);
-        await this.rcon.run(`forceload remove ${x1} ${z1} ${x2} ${z2}`);
+        for (const dimension of this.prepared) await this.server.run(`execute in minecraft:${dimension} run forceload remove ${x1} ${z1} ${x2} ${z2}`);
     }
 
     async killEntities(size, type = '!player') {
@@ -157,8 +193,10 @@ export class Cell {
         // through the course: not around it, under it or over it, and an agent can't fall out. barriers can't be
         // broken in survival and are invisible, so the course looks the same and can be watched from any side
         const [sx, sy, sz] = course.size;
+        // a course may be `open_top` (the sky is over it, for one that is about finding the surface) or
+        // `open_bottom` (the void is under it)
         const shell = [
-            [[-1, -1, -1], [sx, -1, sz]], [[-1, sy, -1], [sx, sy, sz]],
+            ...(course.open_bottom ? [] : [[[-1, -1, -1], [sx, -1, sz]]]), ...(course.open_top ? [] : [[[-1, sy, -1], [sx, sy, sz]]]),
             [[-1, 0, -1], [-1, sy - 1, sz]], [[sx, 0, -1], [sx, sy - 1, sz]],
             [[0, 0, -1], [sx - 1, sy - 1, -1]], [[0, 0, sz], [sx - 1, sy - 1, sz]],
         ];

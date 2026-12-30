@@ -93,7 +93,9 @@ export const serverRunning = (server) => portOpen(server.host, server.rcon_port)
 export async function startServer(server) {
     if (await serverRunning(server)) return false;
     // no console of its own: a server in a console window stops when text in the window is selected
-    const child = spawn(javaPath(), ['-Xms2G', '-Xmx8G', '-jar', serverJar(server.dir), '--nogui'], { cwd: server.dir, detached: true, stdio: 'ignore', windowsHide: true });
+    // the heap can be lowered for a shared machine: "server_memory": { "min": "1G", "max": "3G" } in config.local.json
+    const memory = { min: '2G', max: '8G', ...config().server_memory };
+    const child = spawn(javaPath(), [`-Xms${memory.min}`, `-Xmx${memory.max}`, '-jar', serverJar(server.dir), '--nogui'], { cwd: server.dir, detached: true, stdio: 'ignore', windowsHide: true });
     let failed = null;
     child.once('error', (err) => { failed = err; });
     child.unref();

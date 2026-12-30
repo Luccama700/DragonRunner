@@ -8,7 +8,7 @@ export class SelfPrompter {
         this.interrupt = false;
         this.prompt = '';
         this.idle_time = 0;
-        this.cooldown = 2000;
+        this.cooldown = 300;
     }
 
     start(prompt) {
@@ -54,17 +54,21 @@ export class SelfPrompter {
         let no_command_count = 0;
         const MAX_NO_COMMAND = 3;
         while (!this.interrupt) {
-            const msg = `You are self-prompting with the goal: '${this.prompt}'. Your next response MUST end with a command block. Respond:`;
+            const msg = 'Go on with your goal. Your next response MUST end with a command block. Respond:';
             
-            let used_command = await this.agent.handleMessage('system', msg, -1);
+            let used_command = false;
+            try {
+                used_command = await this.agent.handleMessage('system', msg, -1);
+            } catch (err) {
+                // it left loop_active set, and the goal was never taken up again. Counted like a round without a command
+                console.error('Error in the self-prompt loop, going on:', err);
+            }
             if (!used_command) {
                 no_command_count++;
                 if (no_command_count >= MAX_NO_COMMAND) {
-                    let out = `Agent did not use command in the last ${MAX_NO_COMMAND} auto-prompts. Stopping auto-prompting.`;
-                    this.agent.openChat(out);
-                    console.warn(out);
-                    this.state = STOPPED;
-                    break;
+                    console.warn('No command in several prompts, waiting a little and going on.');
+                    await new Promise(r => setTimeout(r, 10000));
+                    no_command_count = 0;
                 }
             }
             else {

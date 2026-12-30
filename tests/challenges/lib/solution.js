@@ -13,8 +13,18 @@ export const challenge_root = path.join(here, '..');
 export const repo_root = path.join(here, '../../..');
 export const solutions_dir = path.join(challenge_root, 'solutions');
 
+const elsewhere = new Map(); // solutions that are a folder of their own: name -> folder
+
+/** Takes "name=folder", for a framework that is any folder of this machine (a branch's worktree), and returns the name. */
+export function nameSolution(given) {
+    const [, name, dir] = given.match(/^([^=]+)=(.+)$/) ?? [null, given, null];
+    if (dir) elsewhere.set(name, path.resolve(dir));
+    return name;
+}
+
 /** Where a solution's copy of the framework is. "base" is the repository itself. */
 export function solutionDir(name) {
+    if (elsewhere.has(name)) return elsewhere.get(name);
     return name === 'base' ? repo_root : path.join(solutions_dir, name);
 }
 
@@ -115,11 +125,22 @@ function oldCommand(name, params) {
     return null;
 }
 
+// tests/unit/sessions.test.js talks to whatever listens on this port, and has it load a session with a world of its
+// own. On 25 December 2026 that was a run's MindServer, and its agents were sent to another server. Never use it here
+const UNIT_TEST_PORT = 8141;
+
+/** The MindServer port of a run's solution number `index`, counted from the first port and past the unit tests' one. */
+export function mindserverPort(first, index) {
+    const port = first + index;
+    return first <= UNIT_TEST_PORT && port >= UNIT_TEST_PORT ? port + 1 : port;
+}
+
 export class Solution {
     /**
      * @param {string} name - a folder in solutions/, or "base".
      * @param {object} options - index and slot (to keep ports and names apart), agents (how many), host, port, out_dir,
-     *   and modes when the agents are to have other ones than MODES.
+     *   modes when the agents are to have other ones than MODES, and model: an agent's name => the model part of
+     *   its profile, in place of the mock model with nothing to say.
      */
     constructor(name, options) {
         this.name = name;
@@ -128,7 +149,7 @@ export class Solution {
             throw new Error(`No solution "${name}" at ${this.dir}. Make one with: node tests/challenges/fork.js ${name}`);
         this.options = options;
         const slot = options.slot ?? 0;
-        this.mindserver_port = 8110 + slot * 20 + options.index;
+        this.mindserver_port = mindserverPort(options.mind ?? 8110 + slot * 20, options.index);
         // names a person can tell apart: a first name and the solution, like Ada_base. no two agents of one run
         // share a first name, and runs in other slots start further down the list
         const tag = name.replace(/[^A-Za-z0-9]/g, '').substring(0, 8) || 'sol';
@@ -151,7 +172,7 @@ export class Solution {
         mkdirSync(path.join(out_dir, 'logs'), { recursive: true });
         const profiles = this.agent_names.map(name => {
             const file = path.join(profile_dir, `${name}.json`);
-            writeFileSync(file, JSON.stringify({ name, model: { api: 'mock', params: { rules: [] } }, cooldown: 0, modes: this.options.modes ?? MODES }, null, 2));
+            writeFileSync(file, JSON.stringify({ name, model: this.options.model?.(name) ?? { api: 'mock', params: { rules: [] } }, cooldown: 0, modes: this.options.modes ?? MODES, ...(this.options.model && { embedding: this.options.model(name) }) }, null, 2));
             return file;
         });
         const settings = {
@@ -159,9 +180,10 @@ export class Solution {
             mindserver_port: this.mindserver_port,
             base_profile: 'survival', load_memory: false, init_message: '', listen_cooldown: 0,
             only_chat_with: [], chat_ingame: false, narrate_behavior: false, speak: false, language: 'en',
-            render_bot_view: false, allow_vision: false, allow_insecure_coding: false,
+            render_bot_view: false, allow_vision: false, allow_insecure_coding: !!this.options.coding,
             code_timeout_mins: -1, log_all_prompts: false, blocked_actions: [], show_command_syntax: 'none',
             spawn_timeout: 120,
+            ...(this.options.sight ? { sight: this.options.sight } : {}),
             bot_view_distance: this.options.view_distance ?? 6, // what the test server's cap gave before it was raised for a player
         };
         this.log_path = path.join(out_dir, 'logs', `${this.name}.log`);
@@ -185,6 +207,14 @@ export class Solution {
         if (joined.length === 0)
             throw new Error(`No agent of "${this.name}" joined the world. See ${this.log_path}`);
         return joined;
+    }
+
+    /** The names of the commands this framework has, or null when it can not say. */
+    async commandNames(agent) {
+        return this.command_names ??= await new Promise(resolve => this.socket.timeout(8000).emit('get-commands', agent, (err, res) => {
+            const list = Array.isArray(res) ? res : res?.commands;
+            resolve(err || !Array.isArray(list) ? null : list.map(command => String(command.name).replace(/^!/, '')));
+        }));
     }
 
     inGame(agent) {

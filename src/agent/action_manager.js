@@ -1,5 +1,43 @@
 import assert from 'assert';
+import { AsyncLocalStorage } from 'async_hooks';
+import * as mc from '../utils/mcdata.js';
+import { inventoryChange, inventoryNow } from './wake.js';
+import { ProgressWatch } from './library/progress.js';
 const MAX_OUTPUT_CHARS = 2000;
+
+// (r4) The net under every action. A command waited on a promise that never settled (a dig, as a portal took the bot)
+// and the agent stood for five minutes: no timeout, since commands had none, and no interrupt, since nobody was
+// asked. So every action has a ceiling, and one that gets nowhere for a minute is given up and the model asked anew.
+export const NET = {
+    ceiling: 40, // minutes, for an action that names none: more than the longest a command may ask for (fightDragon, 30)
+    still: 60000, // ms without a move, a gain, a new line in the log or a call of the model
+    still_by_mobs: 300000, // the same with hostile mobs about: walled in or on a pillar it waits for them, and says nothing
+    let_go: 5000, // ms an action that was told to stop has to end by itself, before it is left behind
+    look: 1000, // ms between two looks at it
+};
+const LEFT_BEHIND = Symbol('left behind');
+// The action a piece of code runs for. One that was left behind and wakes up later reads the interrupt as set for
+// good: the next action has cleared the bot's, and the two would move the one body.
+const running = new AsyncLocalStorage();
+function keepStopped(bot) {
+    if (!bot || bot.keeps_stopped) return;
+    let code = bot.interrupt_code;
+    try {
+        Object.defineProperty(bot, 'interrupt_code', { configurable: true, enumerable: true, get: () => code || !!running.getStore()?.left_behind, set: (value) => { code = value; } });
+        Object.defineProperty(bot, 'keeps_stopped', { value: true });
+    } catch (err) { /* a bot that does not let itself be changed */ }
+}
+
+/** Whether the bot stands still on purpose in a way the progress watch does not know of: a wait it declared, or a fight. */
+function standsOnPurpose(bot) {
+    if (Date.now() < (bot.declared_wait?.until ?? 0)) return true;
+    return !!(bot.in_combat || bot.in_duel || bot.towering || bot.breaking_off || bot.escaping || bot.shielding_creeper || bot.surfacing || bot.falling_to_water || bot.usingHeldItem);
+}
+function mobsAbout(bot) {
+    const me = bot.entity?.position;
+    try { return !!me && Object.values(bot.entities ?? {}).some(e => e !== bot.entity && e.position && e.isValid !== false && e.position.distanceTo(me) < 16 && mc.isHostile(e)); }
+    catch (err) { return false; }
+}
 
 /**
  * Shortens the log of an action for the model. Runs of lines that only differ in their numbers, like repeated
@@ -34,6 +72,17 @@ export function summarizeOutput(output) {
     return `Action output was long (${output.length} chars) and has been shortened:\n${summary}`;
 }
 
+/** What a command that was cut short had said: lines said again and again once, and of the rest the start and the end. */
+function shortened(output, most = 1600) {
+    const text = output.split('\n').filter((line, i, all) => all.indexOf(line) === i).join('\n');
+    return text.length > most ? text.substring(0, most / 4) + '\n(...)\n' + text.substring(text.length - most * 3 / 4) : text;
+}
+
+function agentInterrupt(agent) {
+    agent.bot.interrupt_code = true; // first: what follows may throw on a bot that is half gone
+    agent.requestInterrupt();
+}
+
 export class ActionManager {
     constructor(agent) {
         this.agent = agent;
@@ -43,10 +92,60 @@ export class ActionManager {
         this.starting = Promise.resolve(); // settles when the last action that asked to start has taken over
         this.waiting = 0; // actions that asked to start and have not taken over yet
         this.timedout = false;
+        this.finished = Promise.resolve(); // settles when the running action has ended
+        this.outcome = null; // how the last action that was not a mode ended: {ok, interrupted}
         this.resume_func = null;
         this.resume_name = '';
         this.last_action_time = 0;
         this.recent_action_counter = 0;
+        this.stopped_by = ''; // who asked the running action to stop first: an action's label, 'danger' or 'death'
+        this.began = null; // when the running action took over, and with what in the inventory
+        this.called_off = 0; // how often everything was called off, by a death or a player: what still waited does not start then
+        this.cut = null; // the last command that was cut short: {label, by, began, seconds, output, gained}
+        this.net = { ...NET };
+        this.run = null; // the action that runs: {label, began, given_up, left_behind, leave(why)}
+        this.left = []; // actions that were left behind and have not ended: [{label, at}]
+    }
+
+    /**
+     * Looks at the running action once a second, on a timer of its own: the modes and the model may be waiting on the
+     * very thing that hangs. Returns the function that ends the looking.
+     */
+    _watch(run) {
+        const { agent } = this, { bot } = agent;
+        let watch = null, model_at = Date.now(), prompts = agent.prompts_started;
+        // the watch of the programs (progress.js), for what it counts as progress: here only how long there was none is read
+        try { watch = new ProgressWatch(bot, { still: Infinity, repeating: Infinity }); } catch (err) { /* a bot with too little on it to be watched */ }
+        const timer = setInterval(() => {
+            if (this.run !== run || run.given_up || !watch) return;
+            try { watch.check(); } catch (err) { return; }
+            const now = Date.now();
+            // the model at work is no stall: a program is being written, or the next turn is planned while this runs
+            if (agent.prompting > 0 || agent.prompter?.awaiting_coding || agent.prompts_started !== prompts) model_at = now;
+            prompts = agent.prompts_started;
+            model_at = Math.max(model_at, agent.prompter?.last_prompt_time ?? 0);
+            if (standsOnPurpose(bot)) { watch.idle = 0; return; }
+            if (watch.idle < (mobsAbout(bot) ? this.net.still_by_mobs : this.net.still) || now - model_at < this.net.still) return;
+            this._giveUp(run, `nothing came of it for ${Math.round(watch.idle / 1000)} s: no move, nothing gained, nothing new said`);
+        }, this.net.look);
+        // not unref'd: with the action waiting on what never comes, this timer is all that keeps the process going until it is given up
+        return () => { clearInterval(timer); watch?.close(); };
+    }
+
+    /** Ends an action that gets nowhere: it is told to stop, and if it does not it is left behind where it hangs. */
+    _giveUp(run, why) {
+        if (this.run !== run || run.given_up) return;
+        run.given_up = why;
+        console.warn(`GIVEN UP: ${run.label} after ${Math.round((Date.now() - run.began) / 1000)} s, ${why}. It is told to stop.`);
+        this.timedout = true; // what it said so far is for the model, as with one that ran out of time
+        this.stopped_by ||= 'stall';
+        try { agentInterrupt(this.agent); } catch (err) { console.error('Could not interrupt:', err); }
+        const timer = setTimeout(() => {
+            if (this.run !== run) return;
+            console.warn(`LEFT BEHIND: ${run.label} did not stop in ${this.net.let_go / 1000} s. It waits on something that does not come: going on without it.`);
+            run.leave('it did not answer the stop either, and was left where it hung');
+        }, this.net.let_go);
+        // nor this one, for the same reason
     }
 
     async resumeAction(actionFn, timeout) {
@@ -61,18 +160,22 @@ export class ActionManager {
         }
     }
 
-    async stop() {
+    async stop(by = '') {
+        if (by === '' || by === 'death') this.called_off++;
         if (!this.executing) return;
+        this.stopped_by ||= by;
+        // these are meant for the running action, and not for one that takes over before this has looked again
+        const running = ['danger', 'timeout', 'check'].includes(by) ? this.began : null;
         // prevent modes from starting a new action during the poll gap while stop() waits for executing to clear
         this.waiting++;
         const timeout = setTimeout(() => {
             this.agent.cleanKill('Code execution refused stop after 10 seconds. Killing process.');
         }, 10000);
         try {
-            while (this.executing) {
+            while (this.executing && (!running || this.began === running)) {
                 this.agent.requestInterrupt();
                 console.log('waiting for code to finish executing...');
-                await new Promise(resolve => setTimeout(resolve, 100));
+                await Promise.race([this.finished, new Promise(resolve => setTimeout(resolve, 100))]);
             }
         } finally {
             clearTimeout(timeout);
@@ -104,6 +207,8 @@ export class ActionManager {
 
     async _executeAction(actionLabel, actionFn, timeout = 10) {
         let TIMEOUT;
+        let finish = () => {};
+        let unwatch = () => {}, run = null;
         try {
             if (this.last_action_time > 0) {
                 let time_diff = Date.now() - this.last_action_time;
@@ -130,6 +235,8 @@ export class ActionManager {
             // also tell agent.bot to stop various actions
             // actions take over in the order they asked to. stop() only looks every 300 ms, and without the line a
             // mode that sees an idle agent in that gap gets in first, again and again, while the action still waits
+            const called_off = this.called_off;
+            await this._letFightEnd(actionLabel); // before it takes its place in line: see there
             const ahead = this.starting;
             let started;
             this.starting = new Promise(resolve => { started = resolve; });
@@ -139,50 +246,62 @@ export class ActionManager {
                 // a command does not cut in on the bot saving its own life. self_preservation only runs to get to
                 // air, out of lava or fire, or away at low health, and a command that ended it was taking the place of
                 // the swim to air every few seconds: the bot drowned with both of them unfinished. The command
-                // waits for it, for twelve seconds at most
+                // waits for it, for twelve seconds at most, or thirty while the air is still low: the model is asked while
+                // a swim goes on (wake.js), and its answer must not end one that takes long
                 if (this.executing && this.currentActionLabel === 'mode:self_preservation' && !this.agent.bot?.in_combat && !actionLabel.startsWith('mode:')) {
                     const waited_from = Date.now();
-                    while (this.executing && this.currentActionLabel === 'mode:self_preservation' && !this.agent.bot?.in_combat && Date.now() - waited_from < 12000)
+                    while (this.executing && this.currentActionLabel === 'mode:self_preservation' && !this.agent.bot?.in_combat && Date.now() - waited_from < (this.agent.bot?.oxygenLevel < 10 ? 30000 : 12000))
                         await new Promise(resolve => setTimeout(resolve, 100));
-                }
-                // do not drop the shield mid-creeper-fuse or cut off an active self-defense action mid-fight/retreat
-                // (z1) a fight is a fight whichever of the three modes it runs as (combat.js)
-                const fighting = () => this.executing && !!this.agent.bot?.in_combat && ['mode:aggression', 'mode:self_defense', 'mode:self_preservation'].includes(this.currentActionLabel);
-                if (fighting() && !actionLabel.startsWith('mode:')) {
-                    const is_combat = actionLabel === 'action:attack';
-                    const waited_from = Date.now();
-                    const max_wait = is_combat ? 2500 : 8000;
-                    while (fighting() && !this.agent.bot?.interrupt_code && Date.now() - waited_from < max_wait) {
-                        if (is_combat && !this.agent.bot?.shielding_creeper) break;
-                        await new Promise(resolve => setTimeout(resolve, 100));
-                    }
                 }
                 if (this.executing) {
                     console.log(`action "${actionLabel}" trying to interrupt current action "${this.currentActionLabel}"`);
                 }
-                await this.stop();
+                if (called_off === this.called_off) await this.stop(actionLabel);
             } finally {
                 this.waiting--;
                 started();
+            }
+            if (called_off !== this.called_off) {
+                // the bot died, or a player said stop, while this waited: it was meant for the body and the plan before that
+                if (!actionLabel.startsWith('mode:')) this.outcome = { ok: false, interrupted: true };
+                return { success: false, message: '', interrupted: true, timedout: false };
             }
 
             // clear bot logs and reset interrupt code
             this.agent.clearBotLogs();
 
+            run = { label: actionLabel, began: Date.now(), given_up: null, left_behind: null };
+            const left = new Promise(resolve => { run.leave = (why) => { run.left_behind = why; keepStopped(this.agent.bot); resolve(LEFT_BEHIND); }; });
+            this.run = run;
             this.executing = true;
+            this.timedout = false; // one that ran out of time made every later interruption look like it
+            this.finished = new Promise(resolve => { finish = resolve; });
             this.currentActionLabel = actionLabel;
             this.currentActionFn = actionFn;
+            this.stopped_by = '';
+            this.began = { at: Date.now(), inventory: inventoryNow(this.agent.bot) };
 
-            // timeout in minutes
-            if (timeout > 0) {
-                TIMEOUT = this._startTimeout(timeout);
-            }
+            // timeout in minutes. (r4) An action that names none has the ceiling of them all
+            TIMEOUT = this._startTimeout(timeout > 0 ? timeout : this.net.ceiling);
+            unwatch = this._watch(run);
 
             // start the action
-            await actionFn();
+            const work = running.run(run, actionFn);
+            let result = await Promise.race([work, left]);
+            if (result === LEFT_BEHIND) {
+                // it still hangs there. If it ever comes back it finds itself stopped (keepStopped), and that is said
+                const behind = { label: actionLabel, at: Date.now() };
+                this.left.push(behind);
+                const back = (how) => { this.left = this.left.filter(one => one !== behind); console.warn(`${actionLabel}, left behind ${Math.round((Date.now() - behind.at) / 1000)} s ago, ${how}.`); };
+                Promise.resolve(work).then(() => back('has ended'), (err) => back(`has ended with an error: ${err?.message ?? err}`));
+                result = false;
+            }
+            unwatch();
+            if (this.run === run) this.run = null;
 
             // mark action as finished + cleanup
             this.executing = false;
+            this._noteCut(actionLabel);
             this.agent.bot.modes?.unPauseAll(); // what the action paused was paused for the action
             this.currentActionLabel = '';
             this.currentActionFn = null;
@@ -190,8 +309,14 @@ export class ActionManager {
 
             // get bot activity summary
             let output = this.getBotOutputSummary();
+            if (run.given_up) {
+                const name = actionLabel.replace(/^(action|mode):/, '');
+                output += `${output && !output.endsWith('\n') ? '\n' : ''}${name} was GIVEN UP: ${run.given_up}.${run.left_behind ? ` And ${run.left_behind}.` : ''} Look at where you are and what you carry before you go on, and do it another way.\n`;
+            }
             let interrupted = this.agent.bot.interrupt_code;
             let timedout = this.timedout;
+            // a skill that did not do what it was asked returns false
+            if (!actionLabel.startsWith('mode:')) this.outcome = { ok: result !== false && !timedout, interrupted: !!interrupted };
             this.agent.clearBotLogs();
 
             // if not interrupted and not generating, emit idle event
@@ -202,7 +327,10 @@ export class ActionManager {
             // return action status report
             return { success: true, message: output, interrupted, timedout };
         } catch (err) {
+            unwatch();
+            if (run && this.run === run) this.run = null;
             this.executing = false;
+            this._noteCut(actionLabel);
             this.agent.bot.modes?.unPauseAll();
             this.currentActionLabel = '';
             this.currentActionFn = null;
@@ -211,7 +339,7 @@ export class ActionManager {
             console.error("Code execution triggered catch:", err);
             // Log the full stack trace
             console.error(err.stack);
-            await this.stop();
+            await this.stop('error');
             const stack = err.stack;
             err = err.toString();
 
@@ -221,12 +349,47 @@ export class ActionManager {
                 'Stack trace:\n' + stack+'\n';
 
             let interrupted = this.agent.bot.interrupt_code;
+            if (!actionLabel.startsWith('mode:')) this.outcome = { ok: false, interrupted: !!interrupted };
             this.agent.clearBotLogs();
             if (!interrupted) {
                 this.agent.bot.emit('idle');
             }
             return { success: false, message, interrupted, timedout: false };
+        } finally {
+            finish();
         }
+    }
+
+    /**
+     * Lets a fight or a retreat of the modes go on before a command takes over, for eight seconds at most: it does not
+     * drop the shield in front of a creeper. The command has not taken its place in line meanwhile, because while an
+     * action waits in it no mode is looked at (modes.js), and the bot has to flee or eat when the fight goes badly.
+     */
+    async _letFightEnd(label) {
+        const { bot } = this.agent;
+        // (z1) a fight is a fight whichever of the three modes it runs as (combat.js)
+        const fighting = () => this.executing && !!bot?.in_combat && ['mode:aggression', 'mode:self_defense', 'mode:self_preservation'].includes(this.currentActionLabel);
+        if (label.startsWith('mode:')) return;
+        const attacks = label === 'action:attack';
+        const until = Date.now() + (attacks ? 2500 : 8000);
+        while (fighting() && !bot.interrupt_code && Date.now() < until) {
+            if (attacks && !bot.shielding_creeper) break;
+            await Promise.race([this.finished, new Promise(resolve => setTimeout(resolve, 100))]);
+        }
+    }
+
+    /** Keeps how far a command got when it was cut short, since its output is cleared for the next action. */
+    _noteCut(label) {
+        const { bot } = this.agent;
+        if (!bot.interrupt_code || this.timedout || !this.began || !label.startsWith('action:')) return;
+        const output = String(bot.output).trim();
+        this.cut = {
+            label, by: this.stopped_by, began: this.began.at,
+            // a program is counted from its own start: the writing of it is no time the body worked
+            seconds: Math.round((Date.now() - (this.began.ran_from ?? this.began.at)) / 1000),
+            output: shortened(output),
+            gained: inventoryChange(this.began.inventory, inventoryNow(bot)),
+        };
     }
 
     getBotOutputSummary() {
@@ -238,12 +401,14 @@ export class ActionManager {
     }
 
     _startTimeout(TIMEOUT_MINS = 10) {
-        return setTimeout(async () => {
+        const timer = setTimeout(async () => {
             console.warn(`Code execution timed out after ${TIMEOUT_MINS} minutes. Attempting force stop.`);
             this.timedout = true;
             this.agent.history.add('system', `Code execution timed out after ${TIMEOUT_MINS} minutes. Attempting force stop.`);
-            await this.stop(); // last attempt to stop
+            await this.stop('timeout'); // last attempt to stop
         }, TIMEOUT_MINS * 60 * 1000);
+        timer.unref?.(); // every action has one now: it does not keep a process that is over from ending
+        return timer;
     }
 
 }

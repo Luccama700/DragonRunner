@@ -13,7 +13,13 @@ import { connect, buildSite, removeSite, makeContext, sleep, waitFor, SITE_SIZE 
 import { startAgent } from './harness.js';
 import { tests as skill_tests } from './skills.tests.js';
 import { tests as sandbox_tests } from './sandbox.tests.js';
+import { tests as sight_tests } from './sight.tests.js';
+import { tests as digging_tests, agent_tests as digging_agent_tests } from './digging.tests.js';
+import { tests as recover_tests, agent_tests as recover_agent_tests } from './recover.tests.js';
+import { tests as obsidian_tests, agent_tests as obsidian_agent_tests } from './obsidian.tests.js';
 import { tests as agent_tests } from './agent.tests.js';
+import { tests as nether_tests, agent_tests as nether_agent_tests } from './nether.tests.js';
+import { tests as end_tests, agent_tests as end_agent_tests } from './end.tests.js';
 
 const argv = yargs(hideBin(process.argv))
     .option('filter', { type: 'string', describe: 'Only run tests whose name contains this text' })
@@ -33,8 +39,8 @@ const HOME = [2, 0, 2];
 const select = (tests, group) => tests.filter(test =>
     (!argv.only || argv.only === group) &&
     (!argv.filter || test.name.toLowerCase().includes(argv.filter.toLowerCase())));
-const selected_skill_tests = select([...skill_tests, ...sandbox_tests], 'skills');
-const selected_agent_tests = select(agent_tests, 'agent');
+const selected_skill_tests = select([...skill_tests, ...sandbox_tests, ...sight_tests, ...digging_tests, ...recover_tests, ...obsidian_tests, ...nether_tests, ...end_tests], 'skills');
+const selected_agent_tests = select([...agent_tests, ...digging_agent_tests, ...recover_agent_tests, ...obsidian_agent_tests, ...nether_agent_tests, ...end_agent_tests], 'agent');
 const failures = [];
 let passed = 0;
 
@@ -64,7 +70,7 @@ async function runSkillTests(bot, world) {
     console.log('\nSkills, called directly on the test bot:');
     for (const test of selected_skill_tests) {
         await world.reset();
-        const err = await runTest(test, SKILL_TEST_TIMEOUT, () => test.run(world));
+        const err = await runTest(test, test.timeout ?? SKILL_TEST_TIMEOUT, () => test.run(world));
         if (err) {
             // stop whatever the skill was still doing before the next test starts
             bot.interrupt_code = true;

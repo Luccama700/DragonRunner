@@ -1,19 +1,42 @@
+import { writeFileSync } from 'fs';
 import { History } from './history.js';
+import { MemoryBank } from './memory_bank.js';
 import { Coder } from './coder.js';
 import { VisionInterpreter } from './vision/vision_interpreter.js';
 import { Prompter } from '../models/prompter.js';
 import { initModes } from './modes.js';
 import { initBot } from '../utils/mcdata.js';
 import { watchAggro, isHostile } from './library/mobs.js';
+import { watchPortals } from './portals.js';
 import { installReflexes } from './reflexes.js';
+import { installSenses } from './library/senses.js';
+import { watchFurnaces } from './library/smelting.js';
+import { watchBelongings } from './library/belongings.js';
+import { wearIfBetter } from './library/by_hand.js';
 import { containsLegacyCommand, parseLegacyCommand, parseCommandBlock, formatCommand, commandExists, executeCommand, isAction, blacklistCommands } from './commands/index.js';
+import { runSteps, lookAround, HeadStart } from './tempo.js';
 import { ActionManager } from './action_manager.js';
 import { SelfPrompter } from './self_prompter.js';
+import { WakeUp } from './wake.js';
+import { guardLine } from './death_box.js';
 import { handleTranslation, handleEnglishTranslation } from '../utils/translator.js';
 import { serverProxy, sendOutputToServer } from './mindserver_proxy.js';
 import settings from './settings.js';
 import { speak } from './speak.js';
 import { log, validateNameFormat, handleDisconnection } from './connection_handler.js';
+
+const MOVED_OFF = 3; // blocks from where the model was asked that make it another place
+const ABOUT_HERE = ['!digDown', '!placeHere', '!digStairs']; // commands that say no place
+
+/** Puts what the modes said since the last time into the agent's history, with `where` before it. Returns whether there was any. */
+async function tellBehaviors(agent, where = '') {
+    let log = agent.bot.modes.flushBehaviorLog().trim();
+    if (!log) return false;
+    const MAX_LOG = 500;
+    if (log.length > MAX_LOG) log = '...' + log.substring(log.length - MAX_LOG);
+    await agent.history.add('system', 'Recent behaviors log: \n' + where + log);
+    return true;
+}
 
 export class Agent {
     /**
@@ -56,6 +79,7 @@ export class Agent {
         }
         
         this.history = new History(this);
+        this.bank = new MemoryBank(this);
         this.coder = new Coder(this);
         this.self_prompter = new SelfPrompter(this);
         await this.prompter.initExamples();
@@ -63,14 +87,27 @@ export class Agent {
         let save_data = null;
         if (load_mem) {
             save_data = this.history.load();
+            this.bank.load();
         }
+        else this.history.setAside();
         this.blocked_actions = settings.blocked_actions;
         blacklistCommands(this.blocked_actions);
 
         console.log(this.name, 'logging into minecraft...');
         this.bot = initBot(this.name);
+        // (r4) "leaves_first": false in the profile: leaves that are carried go into no wall, floor, bridge or pillar. "diamond_digs": false: stone
+        // pickaxes are made and worn first also with a diamond one in the pack. Both hold in every command, so they are set here
+        this.bot.leaves_first = this.prompter?.profile?.leaves_first !== false;
+        this.bot.diamond_digs = this.prompter?.profile?.diamond_digs !== false;
+        // "pick_stone": how much cobblestone, cobbled deepslate or blackstone is kept for new pickaxes and goes into no wall of digTunnel (64).
+        // 0 is as it was: digTunnel keeps its fifteen, and getReadyForNether asks for none
+        this.bot.pick_stone = Number(this.prompter?.profile?.pick_stone ?? 64) || undefined;
+        installSenses(this.bot);
         watchAggro(this.bot);
+        watchPortals(this.bot, `./bots/${this.name}/portals.json`, load_mem);
         installReflexes(this.bot);
+        watchFurnaces(this.bot, { file: `./bots/${this.name}/furnaces.json`, load: load_mem, tell: (message) => this.tellOfFurnaces(message) });
+        watchBelongings(this.bot, `./bots/${this.name}/belongings.json`);
         
         // Connection Handler
         const onDisconnect = (event, reason) => {
@@ -125,6 +162,9 @@ export class Agent {
                 console.log(`${this.name} spawned.`);
                 this.clearBotLogs();
               
+                // told once it has respawned, with where it is now and what it lost
+                this.bank.onDeath = (report) => this.self_prompter.isActive() ? this.history.add('system', report) : this.handleMessage('system', report);
+                this.bank.watch(this.bot);
                 this._setupEventHandlers(save_data, init_message, note);
                 this.startEvents();
               
@@ -203,7 +243,13 @@ export class Agent {
             return eat(...args);
         };
 
-        if (save_data?.self_prompt) {
+        const fixed_goal = this.prompter.profile.goal;
+        if (fixed_goal) {
+            await this.history.add('system', (save_data ? 'Your process was restarted; the world went on. ' : 'You have just joined a new world. ') + (init_message ?? ''));
+            await this.self_prompter.handleLoad(fixed_goal, 1);
+            init_message = null;
+        }
+        else if (save_data?.self_prompt) {
             if (init_message) {
                 this.history.add('system', init_message);
             }
@@ -276,15 +322,7 @@ export class Agent {
 
         const checkInterrupt = () => this.self_prompter.shouldInterrupt(self_prompt) || this.shut_up;
         
-        let behavior_log = this.bot.modes.flushBehaviorLog().trim();
-        if (behavior_log.length > 0) {
-            const MAX_LOG = 500;
-            if (behavior_log.length > MAX_LOG) {
-                behavior_log = '...' + behavior_log.substring(behavior_log.length - MAX_LOG);
-            }
-            behavior_log = 'Recent behaviors log: \n' + behavior_log;
-            await this.history.add('system', behavior_log);
-        }
+        await tellBehaviors(this);
 
         // Handle other user messages
         await this.history.add(source, message);
@@ -292,21 +330,54 @@ export class Agent {
 
         if (!self_prompt && this.self_prompter.isActive()) // message is from user during self-prompting
             max_responses = 1; // force only respond to this message, then let self-prompting take over
+        let planned = ''; // an answer the model gave while its last command still ran
+        let deaths; // how many there were when the model was asked
         for (let i=0; i<max_responses; i++) {
             if (checkInterrupt()) break;
             this.flushBotMessages();
+            await this.bank?.settled(); // after a death, not before the bot stands at its respawn point
+            if (this.bank?.data.deaths.length !== deaths) planned = ''; // thought up for the body that died
+            if (i > 0) await tellBehaviors(this); // what the reflexes did since: a goal loop goes round here for hours
+            const danger = this.wake?.tell();
+            if (danger) {
+                await this.history.add('system', danger);
+                planned = ''; // written without knowing of it
+            }
+            if (!planned) deaths = this.bank?.data.deaths.length;
+            const asked_at = planned ? null : this.bot.entity?.position?.clone?.(); // a plan is for where its command ends
+            const asked_when = Date.now();
             let history = this.history.getHistory();
             let res;
             this.prompting++;
             const prompt_number = ++this.prompts_started;
+            // where the bot is moved while the model writes, an answer about that place is not for this one: see below
+            const movedBy = () => { const here = this.bot.entity?.position; return asked_at && here && this.reflex_at >= asked_when ? asked_at.distanceTo(here) : 0; };
+            const head = self_prompt && !planned && settings.start_early && this.self_prompter.isActive() ? new HeadStart(this, source, () =>
+                this.bank?.data.deaths.length === deaths && !checkInterrupt() && this.prompts_started === prompt_number && movedBy() <= MOVED_OFF) : null;
             try {
-                res = await this.prompter.promptConvo(history);
+                if (!planned) this.looked = lookAround(this.bot); // what the answer knows of
+                res = planned || await (head ? this.prompter.promptConvo(history, text => head.hear(text)) : this.prompter.promptConvo(history));
+                planned = '';
                 this.prompts_finished = Math.max(this.prompts_finished, prompt_number);
             } finally {
                 this.prompting--;
+                if (this.wake && !head?.started) this.wake.answering = false;
             }
 
             console.log(`${this.name} full response to ${source}: ""${res}""`);
+
+            if (head?.started && !head.fits(parseCommandBlock(res))) {
+                // the answer broke off, or went on in a way that can not be run, after its first command had been started
+                const command = parseCommandBlock(res);
+                if (res.trim()) await this.history.add(this.name, command ? res.substring(0, command.end) : res);
+                this.bot.coming_steps = []; // nothing comes after it
+                const { result } = await head.run.catch(err => ({ result: String(err) }));
+                await this.history.add('system', `${command?.error?.replace(' None was run.', '') ?? (command ? 'Your answer had another list in the end than the one it began with, and that one was not run.' : 'Your answer did not come whole.')} Only its first command was run, while you wrote the rest: ${formatCommand(head.step)}. ${result ?? 'Cut short.'}`);
+                used_command = true;
+                this.history.save();
+                if (!res.trim() && this.prompts_started !== prompt_number) break; // a newer prompt has taken the turn
+                continue;
+            }
 
             if (res.trim().length === 0) {
                 console.warn('no response')
@@ -329,20 +400,32 @@ export class Agent {
                     continue;
                 }
 
-                if (checkInterrupt()) break;
-                this.self_prompter.handleUserPromptedCmd(self_prompt, isAction(command.commandName));
+                const steps = [command, ...(command.next ?? [])], names = steps.map(step => step.commandName.substring(1)).join(', ');
+                if (head?.started) { /* what follows was looked at when it was started */ }
+                else if (this.bank?.data.deaths.length !== deaths) {
+                    // an order from before the death, for a body that stood somewhere else and had its items
+                    await this.history.add('system', `${names} did NOT run: you died while you were thinking.`);
+                    continue;
+                }
+                if (!head?.started && checkInterrupt()) {
+                    // the command is in the history already, and looked as if it had run
+                    await this.history.add('system', `${names} did NOT run: a reflex or a player came first.`);
+                    break;
+                }
+                // a reflex that took the bot somewhere else while the model thought: it is told, and a command that is about
+                // the very place the bot stands at waits for a word from the model on the new one
+                const moved = head?.started ? 0 : movedBy(), here = this.bot.entity?.position;
+                await tellBehaviors(this, moved > MOVED_OFF ? `While you were thinking you were moved from ${asked_at.floored()} to ${here.floored()}.\n` : '');
+                if (moved > MOVED_OFF && ABOUT_HERE.includes(steps[0].commandName)) {
+                    await this.history.add('system', `${names} did NOT run: it is about the place where you stand, and that is another one now.`);
+                    continue;
+                }
+                this.self_prompter.handleUserPromptedCmd(self_prompt, steps.some(step => isAction(step.commandName)));
 
-                this.routeResponse(source, pre_message, command);
-
-                let execute_res = await executeCommand(this, command);
-                const command_name = command.commandName;
-
-                console.log('Agent executed:', command_name, 'and got:', execute_res);
+                const ran = await runSteps(this, source, pre_message, command, checkInterrupt, i + 1 < max_responses, head?.started ? head : null);
                 used_command = true;
-
-                if (execute_res)
-                    await this.history.add('system', execute_res);
-                else
+                planned = ran.planned;
+                if (!ran.result)
                     break;
             }
             else { // conversation response
@@ -425,7 +508,14 @@ export class Agent {
             }
             if (settings.chat_ingame) {
                 const limit = settings.max_ingame_chat_chars;
-                this.bot.chat(message.length > limit && limit > 0 ? message.substring(0, limit - 3) + '...' : message);
+                const shown = message.length > limit && limit > 0 ? message.substring(0, limit - 3) + '...' : message;
+                // the server kicks a player who is not an operator at ten lines in a row, one less for each second.
+                // A list of quick commands is that many, so what would be too much is not shown in the game
+                const lines = Math.ceil(shown.length / 256), now = Date.now();
+                const load = Math.max(0, (this.chat_load ?? 0) - (now - (this.chat_at ?? now)) / 1000);
+                this.chat_at = now;
+                this.chat_load = load + lines <= 7 ? load + lines : load;
+                if (load + lines <= 7) this.bot.chat(shown);
             }
                 sendOutputToServer(this.name, message);
         }
@@ -465,10 +555,16 @@ export class Agent {
                 this.cleanKill(msg);
             }
         });
+        this.bot.on('playerCollect', (collector, collected) => {
+            if (collector !== this.bot.entity) return;
+            const name = collected.getDroppedItem?.()?.name;
+            if (/_(helmet|chestplate|leggings|boots)$/.test(name ?? '')) setTimeout(() => wearIfBetter(this.bot, name), 100); // the inventory hears of it a moment later
+        });
         this.bot.on('death', () => {
             this.actions.cancelResume();
-            this.actions.stop();
+            this.actions.stop('death');
         });
+        this.wake = new WakeUp(this);
         // what the bot was doing in the seconds before it died, written to the log with its name: where it
         // was, what was running, what its controls were set to and what its modes last said. The log's other
         // lines carry no name, so a death could not be laid at any mode's door
@@ -479,7 +575,7 @@ export class Agent {
             const p = bot.entity.position, v = bot.entity.velocity;
             const keys = ['forward', 'back', 'left', 'right', 'jump', 'sprint', 'sneak'].filter(key => bot.controlState?.[key]).map(key => key[0] === 's' ? key.substring(0, 2) : key[0]).join('');
             const feet = bot.blockAt(p)?.name ?? '?', under = bot.blockAt(p.offset(0, -1, 0))?.name ?? '?';
-            box.push(`${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)} v${v.x.toFixed(1)},${v.y.toFixed(1)},${v.z.toFixed(1)} ${bot.entity.onGround ? 'G' : 'a'} hp${Math.round(bot.health)} [${this.actions.currentActionLabel || 'idle'}] keys:${keys || '-'} ${bot.pathfinder?.isMoving?.() ? 'pf' : ''}${bot.targetDigBlock ? ' dig:' + bot.targetDigBlock.name : ''} on:${under} in:${feet} next:${bot.pathfinder?.nextStep?.() ?? ''}${bot._last_say ? ' say:' + bot._last_say : ''}`);
+            box.push(`${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)} v${v.x.toFixed(1)},${v.y.toFixed(1)},${v.z.toFixed(1)} ${bot.entity.onGround ? 'G' : 'a'} hp${Math.round(bot.health)} [${this.actions.currentActionLabel || 'idle'}] keys:${keys || '-'} ${bot.pathfinder?.isMoving?.() ? 'pf' : ''}${bot.targetDigBlock ? ' dig:' + bot.targetDigBlock.name : ''} on:${under} in:${feet}${guardLine(bot)} next:${bot.pathfinder?.nextStep?.() ?? ''}${bot._last_say ? ' say:' + bot._last_say : ''}`);
             bot._last_say = null;
             if (box.length > 40) box.shift();
         }, 250);
@@ -497,13 +593,7 @@ export class Agent {
         this.bot.on('messagestr', async (message, _, jsonMsg) => {
             if (jsonMsg.translate && jsonMsg.translate.startsWith('death') && message.startsWith(this.name)) {
                 console.log('Agent died: ', message);
-                let death_pos = this.bot.entity.position;
-                let death_pos_text = null;
-                if (death_pos) {
-                    death_pos_text = `x: ${death_pos.x.toFixed(2)}, y: ${death_pos.y.toFixed(2)}, z: ${death_pos.z.toFixed(2)}`;
-                }
-                let dimention = this.bot.game.dimension;
-                this.handleMessage('system', `You died at position ${death_pos_text || "unknown"} in the ${dimention} dimension with the final message: '${message}'. Previous actions were stopped and you have respawned.`);
+                this.bank?.deathMessage(message);
             }
         });
         this.bot.on('idle', () => {
@@ -537,11 +627,16 @@ export class Agent {
             }
         }, INTERVAL);
 
+        const beat = () => { try { writeFileSync(`./bots/${this.name}/heartbeat`, String(Date.now())); } catch { /* next time */ } };
+        beat();
+        setInterval(beat, 5000);
+
         this.bot.emit('idle');
     }
 
     async update(delta) {
         await this.bot.modes.update();
+        this.wake?.update(); // after the modes: a reflex comes before the model's turn
         this.self_prompter.update(delta);
     }
 
@@ -664,7 +759,11 @@ export class Agent {
                 return;
             }
             const late = left < 0 ? ` (it ran out ${Math.round(-left / 1000)} seconds ago, while you were restarting)` : '';
-            this.handleMessage('system', `Timer completed after ${timer.seconds} seconds${late} with message: "${timer.message}"`);
+            const text = `Timer completed after ${timer.seconds} seconds${late} with message: "${timer.message}"`;
+            if (!this.self_prompter.isActive()) return this.handleMessage('system', text);
+            // with a goal on, the goal loop takes the turn: a second loop beside it would cut its commands, and be cut by it
+            this.history.add('system', text);
+            if (this.actions.currentActionLabel.startsWith('action:')) this.actions.stop('timer');
         }, left < 0 ? 5000 : left);
         this.timers.push(timer);
     }
@@ -676,6 +775,22 @@ export class Agent {
                 this.startTimer({ seconds, message, at });
         }
         console.log(`Restored ${this.timers.length} timer(s) from memory.`);
+    }
+
+    /**
+     * Tells the model that a furnace is done, gone or out of range. With a goal on it reads that with its next turn,
+     * like its deaths: a prompt of its own would throw away the answer being written.
+     * @returns {boolean} false if it is busy with no goal on. The furnace watch then tries again a second later.
+     */
+    tellOfFurnaces(message) {
+        if (this.self_prompter.isActive()) {
+            this.history.add('system', message);
+            return true;
+        }
+        if (this.shut_up) return true; // the stats show it
+        if (!this.isIdle() || this.prompting > 0) return false;
+        this.handleMessage('system', message);
+        return true;
     }
 
     /** Takes the messages that waited for the next prompt, as one line of text. Empty if there are none. */

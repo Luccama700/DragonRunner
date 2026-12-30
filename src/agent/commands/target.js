@@ -1,6 +1,7 @@
 import { Vec3 } from 'vec3';
 import { getBlockId, getEntityId } from '../../utils/mcdata.js';
 import { log } from '../library/skills.js';
+import { findSeenBlocks, isHonest, isKnown, knowsMob, recallPlaces, unseenHint, unseenMobHint } from '../library/sight.js';
 
 // A target is what a command acts on, when that is one thing in the world and not just the nearest of a kind.
 // It is an object with exactly one of these fields:
@@ -19,16 +20,16 @@ export const TARGET_FIELDS = ['entity_type', 'entity_id', 'player', 'block_loc',
 
 const FIELD_DOCS = {
     entity_type: '{"entity_type": "zombie"} is the nearest entity of that type',
-    entity_id: '{"entity_id": 4312} is one entity, by the id the entities command lists',
+    entity_id: '{"entity_id": 4312} is one entity, by its id in NEARBY_ENTITIES',
     player: '{"player": "name"} is a player or bot',
     block_type: '{"block_type": "chest"} is the nearest block of that type',
-    block_loc: '{"block_loc": [x, y, z]} is the block at that position, in whole numbers, as describeBlocks lists them',
+    block_loc: '{"block_loc": [x, y, z]} is the block at that position, in whole numbers',
 };
 
 /** The part of the command docs that says how a target is written. */
-export const TARGET_DOCS = 'A param of type target picks the one thing a command acts on. It is an object with exactly one field: ' +
+export const TARGET_DOCS = 'A param of type target picks the one thing a command acts on, with exactly one of these fields, of those the param lists: ' +
     TARGET_FIELDS.map(field => FIELD_DOCS[field]).join('; ') + '. ' +
-    'Each target param lists the fields it accepts, and takes no others. Nearest means nearest to you. An entity id only lasts while that entity is near you, so get it from entities just before using it.\n';
+    'An entity id only lasts while that entity is near you.\n';
 
 /**
  * A param that takes a target.
@@ -51,7 +52,7 @@ export function targetParam({ accepts, description, optional = false, blocks = n
 
 /** How the docs name the type of a target param: "target: entity_type or entity_id". */
 export function describeTargetType(param) {
-    return 'target: ' + param.accepts.join(' or ');
+    return 'target: ' + (param.accepts.length === TARGET_FIELDS.length ? 'any field' : param.accepts.join(' or '));
 }
 
 const allows = (allowed, name) => !allowed || (typeof allowed === 'function' ? allowed(name) : allowed.includes(name));
@@ -146,11 +147,22 @@ export function convertTarget(commandName, name, param, value) {
 const at = (position) => `(${position.x}, ${position.y}, ${position.z})`;
 
 /**
+ * Asked once, before a command for a type of mob begins: whether the bot knows of any. If not it is said, in the same words
+ * whether there is one behind rock or not. What the command then does is not held to it. True on "xray".
+ */
+export function knowsOfAny(bot, type) {
+    if (!isHonest() || Object.values(bot.entities).some(entity => entity !== bot.entity && entity.name === type && knowsMob(bot, entity))) return true;
+    log(bot, `There is no ${type} that you know of.${unseenMobHint()}`);
+    return false;
+}
+
+/**
  * Finds a target in the world, as the bot sees it now.
  * @param {MinecraftBot} bot
  * @param {object} target - a target as convertTarget returns it.
  * @param {object} param - the param it was given for: its blocks, entities and range are held to here too.
- * @returns {{block: Block} | {entity: Entity} | {error: string}} the block or entity, or why there is none.
+ * @returns {{block: Block, hidden?: boolean} | {entity: Entity} | {error: string, place?: object}} the block or entity, or why
+ *   there is none. `hidden` when the bot does not know what block it is, `place` when it remembers one too far away to read.
  */
 export function resolveTarget(bot, target, param = {}) {
     const range = param.range ?? 64;
@@ -158,28 +170,34 @@ export function resolveTarget(bot, target, param = {}) {
     if (target.block_loc) {
         const position = new Vec3(...target.block_loc);
         const block = bot.blockAt(position);
-        if (!block) return { error: `The block at ${at(position)} is too far away to see.` };
+        if (!block) return { error: position.distanceTo(here) < 48 ? `The land at ${at(position)} is not loaded yet, though it is near: wait a second or two and try again.` : `The block at ${at(position)} is too far away to see.` };
+        const hidden = !isKnown(bot, position);
+        if (hidden && param.blocks) return { error: `You can not see the block at ${at(position)} and have not seen it before.` };
         if (!allows(param.blocks, block.name))
             return { error: `The block at ${at(position)} is ${block.name}, not ${wantedText(param, param.blocks)}.` };
-        return { block };
+        return hidden ? { block, hidden } : { block };
     }
     if (target.block_type) {
         // a liquid is taken from its source, which is what a bucket fills from
         const liquid = target.block_type === 'water' || target.block_type === 'lava';
         const id = getBlockId(target.block_type);
-        const found = bot.findBlocks({ matching: liquid ? (block) => block.type === id && block.metadata === 0 : id, maxDistance: range, count: 1 });
-        if (!found.length) return { error: `Could not find any ${liquid ? 'source ' : ''}${target.block_type} within ${range} blocks.` };
+        const found = findSeenBlocks(bot, { matching: liquid ? (block) => block.type === id && block.metadata === 0 : id, maxDistance: range, count: 1 });
+        if (!found.length) {
+            const [place] = recallPlaces(bot, target.block_type, range, 1);
+            if (place) return { place, error: `The nearest ${target.block_type} you remember is at ${at(place.position)}, ${Math.round(place.distance)} blocks away, ${place.note}. It is too far away to see now.` };
+            return { error: `Could not find any ${liquid ? 'source ' : ''}${target.block_type} within ${range} blocks.${unseenHint(bot)}` };
+        }
         return { block: bot.blockAt(found[0]) };
     }
     if (target.player) {
         const entity = bot.players[target.player]?.entity;
-        if (!entity) return { error: `Could not find player ${target.player} nearby.` };
+        if (!entity || !knowsMob(bot, entity)) return { error: `Could not find player ${target.player} nearby.${unseenMobHint()}` };
         return { entity };
     }
     if (target.entity_id !== undefined) {
         const entity = bot.entities[target.entity_id];
-        if (!entity || entity === bot.entity)
-            return { error: `No entity with id ${target.entity_id} is near you. It may have died, or gone too far away. The entities command lists the ids there are now.` };
+        if (!entity || entity === bot.entity || !knowsMob(bot, entity))
+            return { error: `No entity with id ${target.entity_id} is near you. It may have died, or gone too far away. The entities command lists the ids there are now.${unseenMobHint()}` };
         if (entity.type === 'player' && !param.accepts?.includes('player'))
             return { error: `Entity ${target.entity_id} is the player ${entity.username}, which this does not take.` };
         if (entity.type !== 'player' && !allows(param.entities, entity.name))
@@ -187,8 +205,9 @@ export function resolveTarget(bot, target, param = {}) {
         return { entity };
     }
     if (target.entity_type) {
-        const entity = bot.nearestEntity(e => e.name === target.entity_type && e.position.distanceTo(here) < range);
-        if (!entity) return { error: `Could not find any ${target.entity_type} within ${range} blocks.` };
+        const entity = bot.nearestEntity(e => e.name === target.entity_type && e.position.distanceTo(here) < range && knowsMob(bot, e));
+        // mobs and things are only known to about 64 blocks, whatever range is asked for
+        if (!entity) return { error: range > 64 ? `No ${target.entity_type} is loaded near you. Entities are only seen to about 64 blocks, so there may be some further off.${unseenMobHint()}` : `Could not find any ${target.entity_type} within ${range} blocks.${unseenMobHint()}` };
         return { entity };
     }
     return { error: 'The target names nothing.' };
@@ -235,6 +254,8 @@ export const LOOKED_AT = targetParam({
     accepts: EVERY_FIELD, bare: ['entity_type', 'block_type', 'player'],
     description: 'What to look at.',
 });
+
+export const PLACE = targetParam({ accepts: ['block_loc'], optional: true, description: 'A position.' });
 
 /** The block or entity a target names, as {block} or {entity}. When there is none the bot is told why, and this is null. */
 export function findTarget(agent, target, param) {

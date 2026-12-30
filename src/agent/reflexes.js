@@ -1,17 +1,24 @@
 // What the bot does by reflex, on the physics tick, whatever else is moving it: it is not carried into lava, it
-// does not let go of an edge over a drop, it bats a ghast's fireball back, and it hits a phantom that swoops at
-// it. They run from the one tick loop
+// does not let go of an edge over a drop, it bats a ghast's fireball back, it hits a phantom that swoops at it, and
+// it does not stand by a creeper with a lit fuse. They run from the one tick loop
 // (src/utils/tick.js), which says how cheap anything here has to be.
 import { Vec3 } from 'vec3';
 import { onTick } from '../utils/tick.js';
+import { walkEyesDown } from './library/end.js';
+import { watchFalls } from './falls.js';
+import { inCloud, clouds, cloudOver, cloudRadius, closeUp } from './library/escape.js';
 
 /** Starts the reflexes for a bot. Called once, right after initBot. */
 export function installReflexes(bot) {
+    watchBreath(bot);
     watchFireballs(bot);
     watchSwoopers(bot);
     watchProjectiles(bot);
+    watchCreepers(bot);
     watchHazards(bot);
     watchHollows(bot);
+    walkEyesDown(bot);
+    watchFalls(bot, () => reflexOn(bot, 'self_preservation'));
 }
 
 // (z1) A reflex belongs to a mode, and is off when the mode is: the ones that answer an enemy (a fireball batted
@@ -139,6 +146,9 @@ function watchFireballs(bot) {
             if (distance < coming_distance) { coming = ball; coming_distance = distance; }
         }
         if (!coming) return;
+        // (r4) not in the middle of a hop over a gap (bot._jumping, set from take-off to landing by who hops): without its keys it
+        // falls short. The ball is hit back after the landing
+        if (bot._jumping) return;
         if (!coming.began) coming.began = Date.now();
         // stand still, and keep whoever is walking the bot from walking it on. Sneak is left as it is: at the end
         // of a bridge it is what holds the bot on
@@ -214,22 +224,44 @@ function watchProjectiles(bot) {
     // A meal or a bow started then is ignored by the server, with nothing ever lowering the shield again.
     let meal = false;       // a meal is being eaten
     let main_at = 0;        // when the main hand's item was last put to use
-    const activate = bot.activateItem, deactivate = bot.deactivateItem;
-    bot.activateItem = (offHand = false) => {
-        // a bow while the shield is up: the server would ignore it, so the shield comes down first
-        if (!offHand && off_hand) deactivate();
-        off_hand = !!offHand;
-        if (!offHand) { mine = false; main_at = Date.now(); }
-        return activate(offHand);
+    // (r4) The server ends the use of an item, also of the shield in the other hand, with every block that is placed or clicked, and
+    // no flag here falls with it: whoever had the shield up stood behind nothing from the first block on, for as long as he held it.
+    // So as long as it is meant to be up the server's own word counts, which it sends with the bot's metadata, and where that says
+    // it is down it is raised again. Asked for once more while it is up, the server passes over it. Not in the End, where the fight
+    // stays as it is, and not once nothing has been near or in the air for three seconds: then somebody has forgotten to let it down.
+    let sent_at = 0, seen_up = false, send = null, danger_at = 0, looks = 0;
+    const keepUp = () => {
+        if (!off_hand || !send || String(bot.game?.dimension).includes('the_end')) return;
+        if (looks++ % 4 === 0 && (flying.size || Object.values(bot.entities).some(e => e.kind === 'Hostile mobs' && e.isValid !== false
+            && e.position.distanceTo(bot.entity.position) < (/blaze|ghast/.test(e.name) ? 48 : 24)))) danger_at = Date.now();
+        if (Date.now() - danger_at > 3000 || !bot.inventory.slots[45]?.name.includes('shield')) return;
+        const up = ((bot.entity.metadata?.[8] ?? 0) & 1) === 1;
+        if (up) seen_up = true;
+        else if (seen_up || Date.now() - sent_at > 250) { sent_at = Date.now(); seen_up = false; send(true); }
     };
-    bot.deactivateItem = () => { mine = false; off_hand = false; main_at = 0; return deactivate(); };
-    // mineflayer's consume starts the meal itself, not through bot.activateItem
-    const consume = bot.consume;
-    bot.consume = async () => {
-        if (off_hand) deactivate();
-        off_hand = false; mine = false; meal = true;
-        try { return await consume(); } finally { meal = false; }
+    const wrapItemUse = () => {
+        const activate = bot.activateItem, deactivate = bot.deactivateItem;
+        bot.activateItem = (offHand = false) => {
+            // a bow while the shield is up: the server would ignore it, so the shield comes down first
+            if (!offHand && off_hand) deactivate();
+            off_hand = !!offHand;
+            if (!offHand) { mine = false; main_at = Date.now(); }
+            else { sent_at = danger_at = Date.now(); seen_up = false; send = activate; }
+            return activate(offHand);
+        };
+        bot.deactivateItem = () => { mine = false; off_hand = false; main_at = 0; return deactivate(); };
+        // mineflayer's consume starts the meal itself, not through bot.activateItem
+        const consume = bot.consume;
+        bot.consume = async () => {
+            if (off_hand) deactivate();
+            off_hand = false; mine = false; meal = true;
+            try { return await consume(); } finally { meal = false; }
+        };
     };
+    // mineflayer's plugins come in after this runs, and put their own functions over whatever is there: wrapped before
+    // that, none of this was ever called, and the shield in the off hand was taken for a busy main hand
+    if (bot.activateItem) wrapItemUse();
+    else bot.once('inject_allowed', wrapItemUse);
 
     // The server sends a projectile's place only now and then (an arrow's once a second, a fireball's twice) and
     // mineflayer does not move it in between, so where it is has to be worked out: from the speed it was thrown
@@ -267,14 +299,17 @@ function watchProjectiles(bot) {
     };
 
     onTick(bot, 'projectiles', () => {
-        if (!bot.entity || bot.health <= 0) return;
+        if (!bot.entity) return;
+        if (bot.health <= 0) { mine = false; off_hand = false; return; } // who comes back to life has nothing raised
+        keepUp();
         if (mine && !bot.usingHeldItem) bot.usingHeldItem = true; // mineflayer's flag fell, the shield did not
         const lower = () => { if (mine) { mine = false; try { bot.deactivateItem(); } catch (err) { /* nothing held */ } } };
         const shield = bot.inventory.slots[45];
         if (!reflexOn(bot, 'self_defense') || !shield || !shield.name.includes('shield')) { lower(); return; }
         // the bow duel has its own shield and its own facing, between all the archers at once: left to it
-        if (bot.in_duel) { if (mine) lower(); return; }
-        if (count++ % 4 === 0) aimer = findAimer();
+        // (but not to a creeper with its fuse lit, which it does not look for)
+        if (bot.in_duel && !litCreeper(bot)) { if (mine) lower(); return; }
+        if (count++ % 4 === 0) aimer = findAimer() ?? creeperClose(bot);
         else if (aimer && (aimer.isValid === false || bot.entities[aimer.id] !== aimer)) aimer = null;
 
         // what is in the air and will be at the bot within three quarters of a second
@@ -326,6 +361,10 @@ function watchProjectiles(bot) {
             if (ticks < coming_in) { coming = shot; coming_in = ticks; }
         }
 
+        // a creeper with its fuse lit comes before all of that: the shield is turned to it until it has blown up
+        const creeper = litCreeper(bot);
+        if (creeper) coming = { at: creeper.position };
+
         // a bow being drawn, a meal: left alone. A bow is taken to be drawn for a second and a half when the flag falls
         const busy_hand = meal || (!off_hand && (bot.usingHeldItem || Date.now() - main_at < 1500));
         if (!coming && !aimer) {
@@ -333,7 +372,8 @@ function watchProjectiles(bot) {
             return;
         }
         quiet = 0;
-        if (busy_hand) return;
+        if (busy_hand && !creeper) return;
+        if (busy_hand) { try { bot.deactivateItem(); } catch (err) { /* nothing held */ } bot.usingHeldItem = false; meal = false; }
         if (!bot.usingHeldItem) {
             try { bot.activateItem(true); mine = true; } catch (err) { return; }
         }
@@ -343,8 +383,320 @@ function watchProjectiles(bot) {
         if (coming && bot.pathfinder) bot.pathfinder.holdUntil = performance.now() + 150;
         if (coming && !still) for (const key of ['forward', 'back', 'left', 'right', 'sprint']) bot.setControlState(key, false);
         const dx = face.position.x - bot.entity.position.x, dz = face.position.z - bot.entity.position.z;
-        if (dx * dx + dz * dz > 0.04) bot.look(Math.atan2(-dx, -dz), mine ? 0 : bot.entity.pitch, true).catch(() => {});
+        // (a blast is blocked by the level direction alone, however short: a creeper on the edge over the bot has one too)
+        // (r4) but one that dropped right on top of the bot may as well be a hair behind it, and then the shield takes nothing: a
+        // step back, away from where the shield is held, and it is in front. The keys are let go of on the next tick, above
+        if (creeper && dx * dx + dz * dz < 0.0025) bot.setControlState('back', true);
+        else if (dx * dx + dz * dz > (creeper ? 1e-4 : 0.04)) bot.look(Math.atan2(-dx, -dz), mine ? 0 : bot.entity.pitch, true).catch(() => {});
     });
+}
+
+// Creepers. One that is within 3 blocks and sees the bot lights its fuse, which burns for a second and a half and
+// goes out again when it loses sight of the bot or the bot is 7 blocks off. The modes look every 300 ms, and not at
+// all while an action is about to take over, and then the action has to end first: the live run's second death was a
+// creeper at a bot that was digging ore, with a shield in its off hand and nothing done about it (with aggression
+// off no mode was answering a creeper when there was a shield). So a lit fuse is answered here, on the tick, by
+// what the entity says of itself: the dark and a dig make no difference to that.
+//   - with a shield in the off hand it is raised and turned to the creeper (watchProjectiles, which has the shield):
+//     it takes the whole blast, and what the bot was doing goes on
+//   - without one the bot runs, the way that gets it furthest off
+//   - with nowhere to run, down in the hole it is digging, it puts a block between its eyes and the creeper's: the
+//     fuse goes out. A creeper standing where the block has to go is hit first, which knocks it back
+// A fight that is dealing with the creeper itself (attackEntity) is left alone.
+// (r4) Two more ways to die of one, both in the overworld at full health: with the shield still in the pack, and under a creeper that
+// came down the shaft. A fall burns its fuse down with it, to a quarter second, and a shield needs that long to be up. So with a
+// creeper near the shield goes into an empty off hand, and it is up before the fuse is lit.
+const FUSE_RANGE = 7;
+const PACK_RANGE = 10;
+
+const inOverworld = (bot) => String(bot.game?.dimension).includes('overworld');
+
+/** A creeper within four blocks that sees the bot, or right over it: one that may light its fuse at any moment. Overworld only. */
+export function creeperClose(bot) {
+    if (!inOverworld(bot) || Date.now() - (bot.creeper_fought ?? 0) < 400) return null;
+    const me = bot.entity.position;
+    for (const id in bot.entities) {
+        const entity = bot.entities[id];
+        if (entity.name !== 'creeper' || entity.isValid === false) continue;
+        const p = entity.position, level = Math.hypot(p.x - me.x, p.z - me.z), over = p.y - me.y;
+        if ((p.distanceTo(me) < 4 || (level < 1.5 && over > 0 && over < 24)) && seesBot(bot, entity)) return entity;
+    }
+    return null;
+}
+
+/** With a creeper near and nothing in the off hand, the shield out of the pack goes there. Not while a window is open. */
+function takeShield(bot) {
+    if (!inOverworld(bot) || bot.inventory.slots[45] || bot.currentWindow || Date.now() - (bot.shield_taken ?? 0) < 1000) return;
+    const shield = bot.inventory.items().find(item => item.name === 'shield');
+    if (!shield) return;
+    const me = bot.entity.position;
+    const near = Object.values(bot.entities).some(({ name, isValid, position: p }) => name === 'creeper' && isValid !== false
+        && (p.distanceTo(me) < PACK_RANGE || (Math.hypot(p.x - me.x, p.z - me.z) < 1.5 && p.y > me.y && p.y - me.y < 24)));
+    if (!near) return;
+    bot.shield_taken = Date.now();
+    Promise.resolve(bot.equip(shield, 'off-hand')).catch(() => {}); // refused: again in a second
+}
+
+const lit = (entity) => entity.name === 'creeper' && entity.isValid !== false && (entity.metadata?.[16] ?? -1) > 0;
+
+function litCreeper(bot) {
+    if (Date.now() - (bot.creeper_fought ?? 0) < 400) return null;
+    // out of lava, or up to air, comes first: these reflexes take the keys, and without them the bot stays in it
+    if (bot.entity.isInLava || bot.surfacing) return null;
+    let nearest = null, nearest_distance = FUSE_RANGE;
+    for (const id in bot.entities) {
+        const entity = bot.entities[id];
+        if (!lit(entity)) continue;
+        const distance = entity.position.distanceTo(bot.entity.position);
+        if (distance < nearest_distance) { nearest = entity; nearest_distance = distance; }
+    }
+    return nearest;
+}
+
+/** Whether nothing solid is between the eyes of a mob and the bot's. */
+export function seesBot(bot, entity) {
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const way = entity.position.offset(0, (entity.height ?? 1.7) * 0.85, 0).minus(eye);
+    const length = way.norm();
+    return length < 0.5 || !bot.world.raycast(eye, way.scaled(1 / length), length);
+}
+
+/**
+ * The way to run from something: of sixteen, the one that ends furthest from it within a few blocks, over ground
+ * that can be run on (a step up, a drop of three at most, nothing that burns or hurts).
+ * @param {(position: Vec3) => object} blockAt
+ * @param {Vec3} pos - the bot.
+ * @param {Vec3} from - what to get away from.
+ * @param {(at: Vec3) => boolean} [out] - with it, the shortest way to a place where this is true instead, within `blocks`.
+ * @returns {{yaw: number, gained: number}|null} null when no way gains a block and a half.
+ */
+export function wayOff(blockAt, pos, from, blocks = 6, out = null) {
+    const solid = (x, y, z) => { const block = blockAt(new Vec3(Math.floor(x), y, Math.floor(z))); return !block || block.boundingBox === 'block'; };
+    const hurts = (x, y, z) => /lava|fire|magma|cactus|berry|wither_rose|powder_snow|cobweb/.test(blockAt(new Vec3(Math.floor(x), y, Math.floor(z)))?.name ?? '');
+    const water = (x, y, z) => blockAt(new Vec3(Math.floor(x), y, Math.floor(z)))?.name === 'water'; // carries it
+    const now = pos.distanceTo(from);
+    let best = null;
+    for (let i = 0; i < 16; i++) {
+        const angle = i * Math.PI / 8;
+        const dx = Math.cos(angle), dz = Math.sin(angle);
+        let y = Math.floor(pos.y + 0.01), end = pos;
+        for (let step = 0.5; step <= blocks; step += 0.5) {
+            const x = pos.x + dx * step, z = pos.z + dz * step;
+            // both shoulders have to get by
+            const shut = (dy) => [-0.3, 0.3].some(side => solid(x - dz * side, y + dy, z + dx * side));
+            if (shut(0)) {
+                if (shut(1) || shut(2) || solid(end.x, y + 2, end.z)) break;
+                y++;
+            } else if (shut(1)) break;
+            let drop = 0;
+            while (drop < 4 && !solid(x, y - 1 - drop, z) && !water(x, y - 1 - drop, z)) drop++;
+            if (drop > 3) break;
+            y -= drop;
+            if (hurts(x, y, z) || hurts(x, y + 1, z) || hurts(x, y - 1, z)) break;
+            const next = new Vec3(x, y, z);
+            if (out) {
+                if (!out(next)) { end = next; continue; }
+                if (!best || step < best.step) best = { yaw: Math.atan2(-dx, -dz), step };
+                break;
+            }
+            if (next.distanceTo(from) < Math.min(now, end.distanceTo(from)) - 0.3) break; // not past it
+            end = next;
+        }
+        if (out) continue;
+        const gained = end.distanceTo(from) - now;
+        if (gained >= 1.5 && (!best || gained > best.gained + 0.01)) best = { yaw: Math.atan2(-dx, -dz), gained };
+    }
+    return best;
+}
+
+const COVER = ['cobblestone', 'cobbled_deepslate', 'dirt', 'netherrack', 'stone', 'deepslate', 'andesite', 'diorite', 'granite', 'tuff', 'oak_planks'];
+
+/** Puts a block between the bot's eyes and an entity's, in the first free cell on the line that has something to hold it. False if there is none. */
+async function coverFrom(bot, entity) {
+    const item = bot.inventory.items().find(stack => COVER.includes(stack.name));
+    if (!item) return false;
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const way = entity.position.offset(0, (entity.height ?? 1.7) * 0.85, 0).minus(eye);
+    const length = way.norm();
+    const feet = bot.entity.position.floored();
+    for (let along = 0.3; along < Math.min(3.5, length - 0.5); along += 0.2) {
+        const cell = eye.plus(way.scaled(along / length)).floored();
+        if (cell.x === feet.x && cell.z === feet.z && (cell.y === feet.y || cell.y === feet.y + 1)) continue;
+        const block = bot.blockAt(cell);
+        if (!block || block.boundingBox === 'block') continue;
+        const off = entity.position.minus(cell);
+        if (off.x > -0.3 && off.x < 1.3 && off.z > -0.3 && off.z < 1.3 && off.y > -1.7 && off.y < 1) continue; // it stands there
+        const side = [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]].map(([x, y, z]) => new Vec3(x, y, z))
+            .find(offset => bot.blockAt(cell.plus(offset))?.boundingBox === 'block');
+        if (!side) continue;
+        if (bot.heldItem?.type !== item.type) await bot.equip(item, 'hand');
+        await bot.placeBlock(bot.blockAt(cell.plus(side)), side.scaled(-1));
+        return true;
+    }
+    return false;
+}
+
+function watchCreepers(bot) {
+    let way = null, count = 0, running = false, covering = false, hit_at = 0, looks = 0;
+    onTick(bot, 'creepers', () => {
+        if (!bot.entity) return;
+        const off = bot.health <= 0 || !reflexOn(bot, 'self_preservation') || bot.game?.gameMode === 'creative';
+        if (!off && looks++ % 3 === 0 && reflexOn(bot, 'self_defense')) takeShield(bot);
+        const creeper = off ? null : litCreeper(bot);
+        const shield = bot.inventory.slots[45]?.name.includes('shield') && reflexOn(bot, 'self_defense');
+        if (!creeper || shield) {
+            if (running) { running = false; for (const key of ['forward', 'sprint', 'jump']) bot.setControlState(key, false); }
+            way = null; count = 0;
+            return;
+        }
+        if (bot.pathfinder) bot.pathfinder.holdUntil = performance.now() + 200;
+        if (covering) return;
+        if (count++ % 4 === 0) way = wayOff(position => bot.blockAt(position, false), bot.entity.position, creeper.position);
+        if (!running) {
+            running = true;
+            if (bot.targetDigBlock) bot.stopDigging();
+            for (const key of ['forward', 'back', 'left', 'right', 'sprint', 'jump', 'sneak']) bot.setControlState(key, false);
+        }
+        if (!way) {
+            bot.setControlState('forward', false);
+            if (!seesBot(bot, creeper)) return;
+            covering = true;
+            Promise.race([coverFrom(bot, creeper), new Promise(resolve => setTimeout(resolve, 600))]).then(covered => {
+                if (covered !== false || Date.now() - hit_at < 500 || !lit(creeper) || creeper.position.distanceTo(bot.entity.position) > 3.2) return;
+                hit_at = Date.now();
+                bot.attack(creeper);
+            }).catch(() => {}).finally(() => { covering = false; });
+            return;
+        }
+        bot.look(way.yaw, 0, true).catch(() => {});
+        bot.setControlState('forward', true);
+        bot.setControlState('sprint', true);
+        bot.setControlState('jump', !!bot.entity.isInWater || (!!bot.entity.isCollidedHorizontally && bot.entity.onGround));
+    });
+}
+
+// (r3) Out of the dragon's breath, at once, whatever runs and whether or not the model is thinking. The breath and
+// what a dragon fireball leaves are clouds that take 6 health a second through any armour; in run 2 the bot stood in one
+// in its cell for the 20 s the model took to answer, and died. A cloud is a disc half a block high: out of its radius is
+// out of it. So the bot runs by the keys the way that gets it furthest from the middle of the cloud, holding whoever
+// walks it, and with no way to run (shut in) digs one out sideways, away from the middle. Once out, a slit or shaft
+// open to the sky within reach, which the breath came in by, is closed, when the bot is under a roof itself.
+// It comes before the creeper and the lava guards in nothing: they do not take the keys while the bot is in a cloud.
+/** With other clouds near, the shortest way out of all of them: away from the middle of one led into the next, and back. */
+function wayOffClouds(blockAt, pos, cloud, near) {
+    const others = near.filter(other => Math.abs(other.position.y - pos.y) < 4);
+    return (others.length > 1 && wayOff(blockAt, pos, cloud.position, 14, (at) => !others.some(other => cloudOver(other, at, 0.8))))
+        || wayOff(blockAt, pos, cloud.position, Math.min(10, cloudRadius(cloud) + 3));
+}
+
+/**
+ * Has the pathfinder go round the clouds about, and through one only where there is no other way: it did not know them. The
+ * reflex ran out of a cloud, let go, and the walk went straight back in (scenes cloud_walk_one and cloud_walk_two, courses/speedrun/reflex).
+ */
+export function roundClouds(bot) {
+    let about = [], known = new Set();
+    const cost = ({ position: p }) => about.some(cloud => Math.hypot(p.x + 0.5 - cloud.position.x, p.z + 0.5 - cloud.position.z) < cloudRadius(cloud) + 1
+        && p.y < cloud.position.y + 0.5 && p.y > cloud.position.y - 1.9) ? 30 : 0;
+    /** Called while the bot is looked after anyway. again: the way in hand was made before this and is made anew. */
+    return (again = false) => {
+        about = clouds(bot, 32);
+        const movements = bot.pathfinder?.movements;
+        if (!about.length || !movements?.exclusionAreasStep) { known.clear(); return; }
+        if (movements.exclusionAreasStep.some(area => area !== cost)) return; // a walk with its own costs for the ground: walkClear (end.js) goes round clouds itself
+        const added = !movements.exclusionAreasStep.includes(cost), fresh = about.some(cloud => !known.has(cloud.id));
+        if (added) movements.exclusionAreasStep.push(cost);
+        known = new Set(about.map(cloud => cloud.id));
+        if ((added || fresh || again) && bot.pathfinder.goal) bot.pathfinder.setMovements(movements);
+    };
+}
+
+function watchBreath(bot) {
+    const round = roundClouds(bot);
+    let count = 0, escaping = false, way = null, digging = false, out_ticks = 0, last = null, closing = false;
+    const blockAt = (position) => bot.blockAt(position, false);
+    const solid = (pos) => { const block = blockAt(pos); return !!block && block.boundingBox === 'block'; };
+    const release = () => { for (const key of ['forward', 'sprint', 'jump']) bot.setControlState(key, false); };
+    onTick(bot, 'breath', () => {
+        if (!bot.entity || bot.health <= 0 || !reflexOn(bot, 'self_preservation') || bot.game?.gameMode === 'creative' || bot.game?.gameMode === 'spectator') return;
+        if (bot.rising && Date.now() - bot.rising < 2500) return; // (end.js) going up over it, on a block under its feet
+        count++;
+        if (!escaping && count % 2) return; // twice a second is enough to notice: a cloud waits half a second before it hurts
+        const cloud = inCloud(bot, bot.entity.position, 0.6);
+        if (!escaping && count % 4 === 0) round();
+        if (!cloud) {
+            if (escaping && ++out_ticks > 2) {
+                round(true);
+                escaping = false; bot.escaping = null; way = null; release();
+                if (last && !closing) { closing = true; closeSlits(bot, last).catch(() => {}).finally(() => { closing = false; }); }
+            }
+            return;
+        }
+        out_ticks = 0; last = cloud.position.clone();
+        if (!escaping) {
+            escaping = true;
+            bot.escaping = { why: 'breath', since: Date.now() };
+            if (bot.targetDigBlock && !digging) bot.stopDigging();
+            for (const key of ['back', 'left', 'right', 'sneak']) bot.setControlState(key, false);
+        }
+        if (bot.pathfinder) bot.pathfinder.holdUntil = performance.now() + 250;
+        if (digging) return;
+        if (!way || count % 4 === 0) way = wayOffClouds(blockAt, bot.entity.position, cloud, clouds(bot));
+        if (way) {
+            bot.look(way.yaw, 0, true).catch(() => {});
+            bot.setControlState('forward', true);
+            bot.setControlState('sprint', true);
+            bot.setControlState('jump', !!bot.entity.isCollidedHorizontally && bot.entity.onGround);
+            return;
+        }
+        // shut in: a way out is dug, feet and head, on the side away from the middle of the cloud
+        release();
+        digging = true;
+        digAway(bot, cloud, solid).catch(() => {}).finally(() => { digging = false; way = null; });
+    });
+}
+
+async function digAway(bot, cloud, solid) {
+    const feet = bot.entity.position.offset(0, 0.01, 0).floored();
+    const off = bot.entity.position.minus(cloud.position);
+    const sides = [[1, 0], [-1, 0], [0, 1], [0, -1]].sort(([ax, az], [bx, bz]) => (bx * off.x + bz * off.z) - (ax * off.x + az * off.z));
+    for (const [dx, dz] of sides) {
+        const cells = [feet.offset(dx, 1, dz), feet.offset(dx, 0, dz)];
+        const blocks = cells.map(pos => bot.blockAt(pos));
+        if (blocks.some(block => !block || /lava|water|bedrock|obsidian/.test(block.name) || (block.boundingBox === 'block' && !block.diggable))) continue;
+        if (/lava/.test(bot.blockAt(feet.offset(dx, -1, dz))?.name ?? '') || !solid(feet.offset(dx, -1, dz))) continue; // nothing to stand on, or lava
+        for (const block of blocks) if (block.boundingBox === 'block') {
+            try { await bot.tool?.equipForBlock?.(block); await bot.dig(block, true); } catch (err) { return; }
+        }
+        // in by the keys
+        bot.look(Math.atan2(-dx, -dz), 0, true).catch(() => {});
+        bot.setControlState('forward', true);
+        for (let i = 0; i < 8; i++) await bot.waitForTicks(1);
+        bot.setControlState('forward', false);
+        return;
+    }
+}
+
+/** The narrow places open to the sky within reach, over the bot's level, closed one block each: the way breath comes in. */
+async function closeSlits(bot, from) {
+    const feet = bot.entity.position.offset(0, 0.01, 0).floored();
+    const solid = (pos) => { const block = bot.blockAt(pos, false); return !!block && block.boundingBox === 'block'; };
+    const covered = (pos) => { for (let dy = 1; dy <= 24; dy++) if (solid(pos.offset(0, dy, 0))) return true; return false; };
+    if (!covered(feet.offset(0, 1, 0))) return; // out in the open: there is nothing to close
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const found = [];
+    for (let dx = -4; dx <= 4; dx++) for (let dz = -4; dz <= 4; dz++) {
+        // the lowest cell of the column that is open to the sky, with an open way under it down to the bot's level
+        for (let dy = 2; dy <= 4; dy++) {
+            const pos = feet.offset(dx, dy, dz);
+            if (solid(pos)) break;
+            if (covered(pos)) continue;
+            const walls = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([x, z]) => solid(pos.offset(x, 0, z))).length;
+            if (walls >= 2 && !solid(pos.offset(0, -1, 0)) && pos.offset(0.5, 0.5, 0.5).distanceTo(eye) <= 4.6) found.push(pos);
+            break;
+        }
+    }
+    found.sort((a, b) => a.distanceTo(from) - b.distanceTo(from));
+    if (found.length) await closeUp(bot, found.slice(0, 3));
 }
 
 function watchHazards(bot) {

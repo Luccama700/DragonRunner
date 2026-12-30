@@ -5,6 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync, utimesSync } from 'fs';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { io as connect } from 'socket.io-client';
@@ -155,7 +156,9 @@ test('the firehose is saved by adding to its copy, and carried on from a save', 
 
 // ---- the MindServer ----
 
-const PORT = 8141;
+// a port nobody has: on a fixed one this test once spoke to the MindServer of a run that happened to be there, and
+// sent its agents into another world
+const PORT = await new Promise(resolve => { const probe = net.createServer().listen(0, '127.0.0.1', () => { const { port } = probe.address(); probe.close(() => resolve(port)); }); });
 /** Stands in for what starts and stops agent processes: it only notes what it was asked, and registers the agent. */
 const control = {
     created: [], destroyed: [],
@@ -229,12 +232,12 @@ test('loading stops the agents there are and starts the saved ones from their sa
     socket.emit('bot-output', 'fay', 'said after the save');
     await sleep(50);
 
-    const loaded = await ask('load-session', { name: 'run', copy: false, world: { port: 25570 } });
+    const loaded = await ask('load-session', { name: 'run', copy: false, world: { port: 9 } });
     assert.equal(loaded.success, true, loaded.error);
     assert.equal(loaded.name, 'run');
     assert.deepEqual(control.destroyed.sort(), ['dee', 'eli', 'fay']);
     assert.deepEqual(control.created.map(s => s.profile.name), ['dee', 'eli']);
-    assert.ok(control.created.every(s => s.port === 25570 && s.host === '127.0.0.1'), 'the world given replaces the saved one');
+    assert.ok(control.created.every(s => s.port === 9 && s.host === '127.0.0.1'), 'the world given replaces the saved one');
     assert.ok(control.created.every(s => s.options.load_memory === true && s.options.init_message === null), 'each starts with its memory and without a prompt');
     assert.ok(control.created.every(s => /loaded from a save/.test(s.options.note)), 'and with a note that it was loaded, for its recent behaviors log');
     assert.ok(control.created.every(s => s.init_message === 'Say hello.' && !('load_memory' in s)), 'and its own settings are as they were saved');

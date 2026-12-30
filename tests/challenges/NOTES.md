@@ -322,3 +322,169 @@ a farm and a branch mine, got iron and diamonds, and lit a portal. The nether is
 many deaths, items lost with each, bots stranded waiting for food from bots that died on the way. Most of what
 it turned up is in the sections above. Left open by it: nothing in the defence is written for water, and bots
 hunting in water with actions they wrote themselves swam too slowly.
+
+## Danger scenes, 25 December 2026 (eval-scenes)
+
+- A try has to be at a place the bot has not died near: `skills.nearRecentDeath` makes it leave blocks alone there for minutes,
+  and a course repeated in one cell then fails for that. `Cell.move()` gives each scene try a new place. The older suites repeat in one cell.
+- The reset of `job.js` leaves full saturation, which gives back a point of health every half second. Scenes drain it first.
+- `execute at X if entity ...` answers nothing when it finds nothing: test for "passed", not for "failed".
+- `tests/unit/sessions.test.js` used port 8141 and a world port of its own, whoever listened there. A run on that port had its
+  agents sent into another world. It now takes a free port, on this branch; `mindserverPort()` in `lib/solution.js` still leaves
+  8141 out, since other branches have the old test.
+- Taking health down with `/damage` is a hit to the bot: one as big as the health that is left makes `self_preservation` run
+  20 blocks before the course has begun (`course.starts.health` in `job.js` still does this). `run_scene.js` lowers the most health instead.
+- With blocks in its pack a bot in a goTo can stop its own fall: the pathfinder sets a block in the middle of the air and the
+  server takes it. The positions show it; which block it was set against was not looked at.
+- A command option given twice to `run.js` becomes a list: `--repeats 1 --repeats 2` starts no agent, and says only FAILED TO START.
+- Check a scene with the job alone and with a body without reflexes before believing it. Six of twelve needed changing.
+## The ladder and its second look (25 Dec 2026, the agent that reviewed eval-ladder)
+
+- A course can now have `goal.check` and `goal.plan` (functions of the run: ask the server, give the next command), a `place` in
+  another dimension (`lib/place.js`), and `calm: true` (no fighting or picking up before the clock starts). A suite with
+  `apart: true` builds every try in a new place: besides deaths, a bot also remembers for three minutes which blocks it could not
+  get, by where they are. When merging `run.js`, keep `|| suite.settings.apart` beside `row.deaths`: without it nothing fails, but
+  the tries of the ladder share a place again.
+- Run a body that does nothing beside the real one (`--solutions base,idle=.` on the ladder). With its reflexes on it earned four
+  blaze rods in 78 s, which nobody had expected from reading the course.
+- A rung that needs a mob's drop measures luck: an agent killed eight endermen and got one pearl. An item in the mob's hand with
+  `drop_chances:{mainhand:2.0f}` and `DeathLootTable:"minecraft:empty"` always drops, once.
+- `/damage` does nothing to the ender dragon. To test one that is dying, merge `{Health:1f,DragonPhase:9}`. Health given back in that
+  phase does not save it.
+## A blaze spawner, measured with commands alone (25 Dec 2026, r3/chamber)
+
+`courses/speedrun/nether/_blaze_probe.js`: a creative bot 10 blocks off, each variant built by RCON, every blaze noted from its
+spawn packet. With a delay of one tick (how soon a free place is filled), 30 s each, blazes a minute: open dais 362 (all over
+the 9x9x3), and in a full fill with only these open: 1x1x2 beside the spawner 12, on top of it 8, beside and one lower 12, 1x1x3
+18, 1x2x2 26, 2x2x2 52, 3x3x2 138, four 1x1x2 round it 40, 1x1x1 0, 1x1x2 on a bottom slab 0. With a torch in the 1x1x2 cell, or
+glowstone beside the 2x2x2, 0: light over about 11 stops it. With the real delay (200 to 800 ticks): the full fill with one
+1x1x2 cell 2.0 a minute (9 in 270 s), all in the cell; the open dais 6 and then none, the cap of 6 held for good, since they
+hover in its box. So the delay sets the rate: a spawner tries again every tick while it finds no room, and a small cell fills
+about 5 s after the delay is over. Filling only what a post beside the spawner reaches (82 of 104 on the scene's dais) is not
+enough: 16 blazes in 7 minutes, nearly all in the far rows left open, 1 rod.
+Chamber built by commands (cell beside, post one out and one down, face at the blaze's feet): 2.1 blazes and 0.86 rods a
+minute over 7 minutes, rods picked up from the post, never below 18 health (22.6 taken in all, not found from what).
+Built by the bot (`BLAZE_WAY.spawner = 'chamber'`, not the default), scene `blaze_spawner_long` (500 s), practice 1 to 3, two
+runs: chamber 6 tries, rods 0 4 5 7 1 2 (0.38 a minute), health lost 34 on average (max 51), 1 death; the default `lone` 6 tries,
+rods 0 1 0 1 0 1 (0.06 a minute), 4.3 lost, no death. So six times the rods for eight times the damage. Where it goes wrong:
+the tunnel along the open bridge to the post (once 20 to 5 health, once no closed way); filling takes 74 to 171 s, about a block a
+second, and the bot is hurt meanwhile (8 to 13 health afterwards, from what was not found); the crawl to the far side
+stalls half way (4 of 8 steps) and the bot cannot get back into its post. Open: the crawl, and an approach from below the bridge.
+## getReadyForNether: where it stands (26 Dec 2026, r4/start)
+
+From empty hands to a lit portal in one command: wood, stone, meat, iron, two pieces of iron armour, golden boots, and then down for
+three diamonds, ten obsidian and the portal, built where the obsidian was made. Practice worlds, Normal, keepInventory off, view 8,
+simulation 7, scripted bots: `start/run.js`. Logs in `results/start-<name>/` (not in git).
+
+Seed 4711001 from the world spawn (name n, two bots, e2fc958 and then d9d4516; no deaths, no cut for air, no lag after the first 30 s):
+| minute of | Ben | Ada |
+| iron pickaxe and shield | 6.6 | 7.9 |
+| three diamonds | 13.1 | 12.8 |
+| ten obsidian | 17.2 (150 s at the pool) | none: no stick left for the pickaxe |
+| in the Nether | 17.6 | 18.3, with a portal cast from lava (107 s) |
+
+Seed 9101, from the world spawn in a wood and 2000 blocks away (name p, two bots, one turn on ba3f3bf; no deaths, no cut for air, no lag):
+| minute of | Ada | Ben |
+| iron pickaxe | 7.5 | 5.6 |
+| three diamonds | 13.9 (44 s) | 14.5 (315 s) |
+| ten obsidian | none: the table was lost | 20.2, two mobs came between |
+| in the Nether | 16.3, cast from lava (66 s way, some 50 s casting) | 20.7 |
+| meals, gold on, lowest health | 16, no, 20 | 1, no, 16 |
+
+What was wrong, and why (each has a test):
+- A crafting table that was taken up rolled away and was given up after 0.6 s: no golden boots, no bed, no diamond pickaxe. It is
+  looked for until it lies still, and wood for another is always kept.
+- A bucket that comes away empty at running water: the line to the source ran along the edge where two rocks meet. It was looked at
+  every 0.08 blocks, which steps over such a corner; the game goes cell by cell and ends at the rock. `cellsOnLine` leaves none out,
+  and where no line is free a block or two are broken. `start/bucket.js`: 0 of 12 before, 16 of 16 now, still water 8 of 8.
+- Short air on the way to ore: ways through flooded caves. Every step but the one for water runs in `skills.byDryWays`. `start/dry.js`.
+- A sealed tunnel that begins in a portal gave up after 11 s (5 of 16 in `start/exits.js`): the bot stands in one half, and the other
+  takes no block. In digging.js by r4/travel.
+- The furnaces burned the last wood, and three diamonds were no pickaxe for want of two sticks. What the tools still take is made into
+  sticks first, and `bot.planks_kept` is left by `burnable`.
+- In land without trees it looked for more with enough for the tools in hand, and said that nothing had gone wrong.
+
+Where a deep portal comes out (`exits.js`, seed 9101, 8 places, lit at -50 and at the surface): height 60 in the middle (33 to 114)
+against 85 (56 to 114), lava within 8 blocks at 6 of 8 against 2 of 8, nobody hurt in the first minute of sealed tunnel.
+
+Open:
+1. The first iron lies ready in the furnace while the other 29 are mined, about two minutes. To go back for it costs two walks; not measured
+   which is quicker.
+2. castNetherPortal: 1 of 4 in the bench, 2 of 2 in the turns above (a skeleton called one away, and the second go did it).
+3. Old against new on six seeds was not done. `old_way.js` was never measured to its end; the old number is that of the real runs.
+4. Food: where no animal is seen on two walks it goes on without, and says so.
+
+## Blazes and endermen on Normal (26 Dec 2026, r4/nether)
+
+Normal difficulty, no keepInventory, full iron and a shield. Few tries each: directions, not rates.
+**Everything with a number in this section up to "With the gate" is from before the gate on blows (`blows.js`, 49bf4a5): part of
+the kills may have gone over the corners of the cell, so it is no proof of how fast or how safe a cell or a stand is.**
+- `blaze_nest` (a crowd of ten at a spawner's platform, 510 s, 7 rods wanted). One blaze at a time in the open, the default
+  before: 0 rods ("no blaze alone"). A closed cell that goes to them (`fromCell`, the default now): 4 rods for 6.5 health, and
+  after fixes 7 rods in 349 s for 26 health, no death. A player's own cell program: 5 rods for 41 health, and out of blocks.
+  With a real model in a whole Nether, another seed: 7 rods in 17 minutes, no death.
+- The way to the spawner is where a hunt dies: two wither skeletons killed a bot at the first step of its tunnel in 13 s. So
+  the way stops, closed, when one that walks is near, and that one is killed through a hole of one block: they cannot reach
+  through it, the sword can.
+- `BLAZE_WAY.spawner = 'chamber'` goes to its post the same covered way now. It was not measured since. The ways `lone`, `post`,
+  `cage` and `fill` are out of the code: they gave 0 to 1 rod in 500 s.
+- Endermen in the open with the sword (`loneEndermen`): 1 try, dead after 307 s with 66 health lost. A blow takes about 4 through
+  full iron on Normal. Part of it (about 25) came with a walk that was called off and went on: `goToPosition` takes a goal taken away
+  for "no path" and digs down. `bot.walk_care.broke_off` ends it for good.
+- A hunt that takes the next enderman in sight, wherever it is, leaves its forest: with a real model it went 110 blocks and
+  50 up, one pearl in seven minutes. Prey is taken within 48 blocks of where the hunt began and 16 up or down (`nearHome`).
+- A stand needs ground they can walk over to it (`groundRound`), not a view: on a shelf it sees many and gets none.
+- From a shelf, first version with these two rules: 8 pearls in 98 s, no health lost. The same version from a wide ledge: 4 pearls in
+  510 s with 17 endermen killed, hurt only (20 to 8 in four seconds) when it left its stand. One good scene is not a rate.
+
+## Meals for the Nether (27 Dec 2026, r4/start)
+
+Counted from the status lines (one in 30 s) of twelve stays of real players in the Nether, the ones with rests of an
+hour and more left out. Meals eaten in ten minutes: normal 1.9 (until it had none left), 2.0, 2.8, 3.2, 4.1, 4.0, easy 2.8, 2.5, 2.8, 2.5, 1.0, 0.9. Seven rods took 4 and 5 meals,
+14 pearls 13 in one try on normal. That is 3.0 on average on normal, ten in 35 minutes, and two are kept for the way on: 12 before the way down, 15 when animals are near.
+- getReadyForNether looks for 12 for up to three minutes, also out of the first hole and with the first iron in the pack.
+- At the lit portal: through with one meal or more, and never up to the land for food, only to animals within 40 blocks on its level. With none up for food by day, for three minutes counted from the land on (until 12 while it is there), and back by itself.
+- In the Nether with fewer than 12 before the rods, or 8 before the pearls: the searches and the blaze hunt stop once for a hoglin within 40 blocks or a crimson forest in sight, and the end of the blaze hunt names food first.
+Not played yet: the way up from the lit portal and back, and the stop for hoglins. Unit tests only.
+
+## Diamonds in sight, caves, water and the ore log (27 Dec 2026, r4/start), four switches in the profile
+
+- "diamonds_in_sight" (true): any diamond ore that comes into sight within 48 blocks is gone to by a closed way, from every step, out of tunnels and shafts too, until there are three (`diamondAside`, start.js;
+  `bot.aside` in closed.js and search.js). Their pickaxe at once; the portal is cast from lava all the same, unless enough obsidian was seen near by.
+- "caves": "closed", "look" (as long as nothing was counted), "walk" or "old" (`caveWay`, closed.js). From y 0 up a shield and 16 health do for a cave. Below: look puts the head out of each cave that a tunnel meets, walk goes
+  through it with shield and chestplate. Never by sculk, a spawner or in the deep dark. Two enemies, a creeper or less than 16 health: shut in, eaten, another way.
+- "water_first" (true): with a bucket, known water near by comes before more iron, and known water counts to 320 blocks.
+- "ore_log" (true): "seen: diamond ore ..." and "passed by: ... ore ..., N blocks at the nearest: reason". Also "a cave at ..., looked out into it / open to walk in / no look out".
+- To count, one hash: all four as they are against "caves": "old" and the first and third false (the log on in both, or there is nothing to count); and "look" against "walk". search_sim.js caves against tunnel first, with {"worth": 25}, what a leg of tunnel takes; it knows no look. Not played yet.
+
+## Obsidian for a second portal, out of the frame on the other side (27 Dec 2026, r4/start)
+
+The pool beside the first portal is no place to count on: in a turn with four bots three had three diamonds or more, and none had lava enough left that it knew of.
+The end of the portal that the game builds in the Nether has fourteen obsidian: counted in eight saved worlds, 14 in each, and ten or more of them (14, once 10) can be mined
+from inside with nothing dangerous beside them. So beside the lit portal only the diamonds are got, and the first nether job takes ten blocks out of that frame (`frameFirst`,
+stronghold_way.js): 9.4 s each with a diamond pickaxe. With them a portal can be built anywhere, so nobody is cut off (`wayOut`, nether job "portal").
+- Right after coming through, not later: on the way back from the blazes it is some 150 blocks there and back again, longer than the digging itself.
+- Diamonds are not looked for blindly: a tunnel from the portal showed three within 150 s in 11 of 32 tries on saved worlds (y -53), 16 of 32 at y -58.
+- The first block puts the portal out, so a frame that was begun is gone on with however often it was cut off, as long as some of it stands, and nether job "portal" takes the
+  rest before it builds. Without a diamond pickaxe, or from further off, it is said that there is no way home yet, and where the rest stands.
+- To be played: run.js --kit frame, and once more with --broken (a mob in the room and the job stopped in the middle, three times), and with --dies (killed with the frame half taken, then in again by a new portal).
+- The place for the new portal is outside the closed room the frame was taken from, so the walk to it leaves that room (`goToCell` with open, obsidian.js). It was refused as leaving the tunnel.
+
+## Obsidian from the lava pool (27 Dec 2026, r4/start), only with "carry_obsidian" in the profile
+
+A portal cast again from a pool, or a way home to the first one, costs the way to the stronghold more than 10 obsidian in the pack do.
+- The first portal is cast and lit as before. If that is before minute 33 (looked at once, when it is lit), with a diamond ore seen within 48 blocks (honest sight) and lava for 10 near: up to 150 s for three
+  diamonds, those that were seen first, then up to 150 s of mining. All of it is broken off at minute 37. In "Missing" it never stands, and "Next" names it as no must.
+- On the way down to the lava two or three diamonds within 5 blocks of the way are taken with the iron pickaxe, whose last 30 uses now do for diamond and gold ore too.
+- For the counting: "portal lit. ..." with the reason when it is left out, "pool found, N diamond ores known", "diamonds, S s", "second portal, S s for diamonds, S s for obsidian" in the log.
+At most it costs 5 minutes and the way back to the portal. Not played yet.
+
+## Pickaxes for the Nether (27 Dec 2026, r4/start)
+
+Counted from the uses left that the player is told with every message. In the Nether two runs on normal wore 260 to 375 uses in ten minutes, ten
+older stays from 140 to 790, most of them 250 to 350: two to three stone pickaxes. From empty hands to the portal it is 1100 to 2300 uses, 1500 as a rule.
+- For 35 minutes some 1150 uses. getReadyForNether makes six stone pickaxes (beside a furnace it waits for, else at the lit portal) and keeps 8 sticks for four more.
+  The wood before the way down has two logs more for it.
+- `freshPickaxe` (digging.js) is for the hunts and searches: a new one with 40 uses or fewer left, out of sticks or wood, three stones and the table, also from a closed cell.
+- A run that stood there with none had sticks and a table and no stone: the hunts had built it into their walls. The last 15 are to be kept.
+Not played yet.

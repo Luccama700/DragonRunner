@@ -1,0 +1,203 @@
+{
+  "obsidian_mine": [
+    { "plan": "collectObsidian", "steps": [
+      {"name": "collectObsidian", "params": {"num": 3}, "until": {"items": {"obsidian": 3}}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "collectBlocks", "params": {"type": "obsidian", "num": 3}, "until": {"items": {"obsidian": 3}}}
+    ] }
+  ],
+  "portal_frame": [
+    { "plan": "buildNetherPortal", "steps": [
+      {"name": "buildNetherPortal", "params": {}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "fillBlocks", "params": {"type": "obsidian", "x1": "@frame.x", "y1": "@frame.y", "z1": "@frame.z", "x2": "@frame+3,0,0.x", "y2": "@frame+3,0,0.y", "z2": "@frame+3,0,0.z"}, "until": {"block": {"is": "obsidian", "at": ["@frame+0,0,0", "@frame+1,0,0", "@frame+2,0,0", "@frame+3,0,0"]}}, "tries": 2},
+      {"name": "fillBlocks", "params": {"type": "obsidian", "x1": "@frame+0,1,0.x", "y1": "@frame+0,1,0.y", "z1": "@frame+0,1,0.z", "x2": "@frame+0,4,0.x", "y2": "@frame+0,4,0.y", "z2": "@frame+0,4,0.z"}, "until": {"block": {"is": "obsidian", "at": ["@frame+0,1,0", "@frame+0,2,0", "@frame+0,3,0", "@frame+0,4,0"]}}, "tries": 2},
+      {"name": "fillBlocks", "params": {"type": "obsidian", "x1": "@frame+3,1,0.x", "y1": "@frame+3,1,0.y", "z1": "@frame+3,1,0.z", "x2": "@frame+3,4,0.x", "y2": "@frame+3,4,0.y", "z2": "@frame+3,4,0.z"}, "until": {"block": {"is": "obsidian", "at": ["@frame+3,1,0", "@frame+3,2,0", "@frame+3,3,0", "@frame+3,4,0"]}}, "tries": 2},
+      {"name": "fillBlocks", "params": {"type": "obsidian", "x1": "@frame+1,4,0.x", "y1": "@frame+1,4,0.y", "z1": "@frame+1,4,0.z", "x2": "@frame+2,4,0.x", "y2": "@frame+2,4,0.y", "z2": "@frame+2,4,0.z"}, "until": {"block": {"is": "obsidian", "at": ["@frame+1,4,0", "@frame+2,4,0"]}}, "tries": 2},
+      {"name": "useOn", "params": {"tool_name": "flint_and_steel", "target": {"block_loc": "@frame+1,0,0"}}}
+    ] }
+  ],
+  "portal_cast": [
+    { "plan": "buildNetherPortal", "steps": [
+      {"name": "buildNetherPortal", "params": {}}
+    ] }
+  ],
+  "enter_nether": [
+    { "plan": "enterNetherPortal", "steps": [
+      {"name": "enterNetherPortal", "params": {}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "goTo", "params": {"target": {"block_type": "nether_portal"}, "closeness": 0}},
+      {"name": "stay", "params": {"seconds": 6}},
+      {"name": "goTo", "params": {"target": {"block_loc": "@frame+1,1,0"}, "closeness": 0}},
+      {"name": "stay", "params": {"seconds": 6}}
+    ] }
+  ],
+  "pearls": [
+    { "plan": "nether endermen", "steps": [
+      {"name": "nether", "params": {"job": "endermen", "num": 4, "seconds": 100}, "until": {"items": {"ender_pearl": 4}}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "enderman"}, "num": 2}, "until": {"items": {"ender_pearl": 4}}, "tries": 8}
+    ] }
+  ],
+  "stronghold": [
+    { "plan": "locateStronghold", "steps": [
+      {"name": "locateStronghold", "params": {}, "read": {"eye": "at x (-?\\d+), z (-?\\d+)"}},
+      {"name": "goTo", "params": {"target": {"block_loc": "~eye,18"}, "closeness": 1}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "useOn", "params": {"tool_name": "ender_eye"}},
+      {"name": "entities", "params": {"range": 48}, "read": {"eye": "eye_of_ender\\(s\\): id \\d+ at \\((-?\\d+), -?\\d+, (-?\\d+)\\)"}},
+      {"name": "goTo", "params": {"target": {"block_loc": "~eye,18"}, "closeness": 1}}
+    ] }
+  ],
+  "end_frame": [
+    { "plan": "openEndPortal", "steps": [
+      {"name": "openEndPortal", "params": {}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "useOn", "params": {"tool_name": "ender_eye", "target": {"block_loc": "@empty1"}}, "until": {"block": {"is": "end_portal_frame[eye=true]", "at": ["@empty1"]}}, "tries": 3},
+      {"name": "useOn", "params": {"tool_name": "ender_eye", "target": {"block_loc": "@empty2"}}, "until": {"block": {"is": "end_portal_frame[eye=true]", "at": ["@empty2"]}}, "tries": 3},
+      {"name": "useOn", "params": {"tool_name": "ender_eye", "target": {"block_loc": "@empty3"}}, "until": {"block": {"is": "end_portal_frame[eye=true]", "at": ["@empty3"]}}, "tries": 3}
+    ] }
+  ],
+  "enter_end": [
+    { "plan": "enterEndPortal", "steps": [
+      {"name": "enterEndPortal", "params": {"override": true, "without_spawn": true}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "goTo", "params": {"target": {"block_type": "end_portal"}, "closeness": 0}},
+      {"name": "goTo", "params": {"target": {"block_loc": "@middle"}, "closeness": 0}}
+    ] }
+  ],
+  "crystals": [
+    { "plan": "destroyCrystals", "steps": [
+      {"name": "destroyCrystals", "params": {}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "end_crystal"}, "num": 3}, "until": {"gone": "end_crystal"}, "tries": 12}
+    ] }
+  ],
+  "dragon": [
+    { "plan": "fightDragon", "steps": [
+      {"name": "fightDragon", "params": {"max_minutes": 2.5}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "ender_dragon"}, "num": 1}, "until": {"slain": "ender_dragon"}, "tries": 50}
+    ] }
+  ],
+  "barter": [
+    { "plan": "nether barter", "steps": [
+      {"name": "nether", "params": {"job": "barter", "num": 8, "seconds": 80}, "until": {"traded": {"gold_ingot": 6}}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "useOn", "params": {"tool_name": "gold_ingot", "target": {"entity_type": "piglin"}}, "until": {"traded": {"gold_ingot": 6}}, "tries": 20}
+    ] }
+  ],
+  "wood": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "collectBlocks", "params": {"type": "$log", "num": 5}, "until": {"items": {"$log": 5}}}
+    ] }
+  ],
+  "stone_tools": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "craftRecipe", "params": {"recipe_name": "$planks", "num": 4}, "until": {"items": {"$planks|wooden_pickaxe": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "stick", "num": 2}, "until": {"items": {"stick": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "crafting_table", "num": 1}, "until": {"items": {"crafting_table": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "wooden_pickaxe", "num": 1}, "until": {"items": {"wooden_pickaxe": 1}}},
+      {"name": "collectBlocks", "params": {"type": "stone", "num": 6}, "until": {"items": {"cobblestone": 6}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "stone_pickaxe", "num": 1}, "until": {"items": {"stone_pickaxe": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "stone_axe", "num": 1}, "until": {"items": {"stone_axe": 1}}}
+    ] }
+  ],
+  "food": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "$animal"}, "num": 3}, "until": {"items": {"$raw|$cooked": 3}}},
+      {"name": "smeltItem", "params": {"item_name": "$raw", "num": 3}, "until": {"items": {"$cooked": 3}}, "when": {"items": {"$raw": 3}}}
+    ] }
+  ],
+  "iron": [
+    { "plan": "digTunnel", "sight": "honest", "steps": [
+      {"name": "collectBlocks", "params": {"type": "iron_ore", "num": 2}, "until": {"items": {"raw_iron|iron_ingot": 2}}, "tries": 2},
+      {"name": "digTunnel", "params": {"x": "@vein.x", "y": "@vein.y", "z": "@vein.z"}, "until": {"items": {"raw_iron|iron_ingot": 3}}, "tries": 2},
+      {"name": "collectBlocks", "params": {"type": "iron_ore", "num": 2}, "until": {"items": {"raw_iron|iron_ingot": 3}}, "tries": 2},
+      {"name": "smeltItem", "params": {"item_name": "raw_iron", "num": 3}, "when": {"items": {"raw_iron": 3}}, "until": {"items": {"iron_ingot": 3}}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "collectBlocks", "params": {"type": "iron_ore", "num": 3}, "until": {"items": {"raw_iron|iron_ingot": 3}}},
+      {"name": "smeltItem", "params": {"item_name": "raw_iron", "num": 3}, "until": {"items": {"iron_ingot": 3}}, "when": {"items": {"raw_iron": 3}}}
+    ] }
+  ],
+  "bucket": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "craftRecipe", "params": {"recipe_name": "bucket", "num": 1}, "until": {"items": {"bucket|water_bucket": 1}}},
+      {"name": "useOn", "params": {"tool_name": "bucket", "target": {"block_type": "water"}}, "until": {"items": {"water_bucket": 1}}}
+    ] }
+  ],
+  "shield": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "craftRecipe", "params": {"recipe_name": "shield", "num": 1}, "until": {"items": {"shield": 1}}},
+      {"name": "equip", "params": {"item_name": "shield"}, "until": {"slots": {"weapon.offhand": "shield"}}}
+    ] }
+  ],
+  "armour": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "craftRecipe", "params": {"recipe_name": "iron_helmet", "num": 1}, "until": {"items": {"iron_helmet": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "iron_chestplate", "num": 1}, "until": {"items": {"iron_chestplate": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "iron_leggings", "num": 1}, "until": {"items": {"iron_leggings": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "iron_boots", "num": 1}, "until": {"items": {"iron_boots": 1}}},
+      {"name": "equip", "params": {"item_name": "iron_helmet"}, "until": {"slots": {"armor.head": "iron_helmet"}}},
+      {"name": "equip", "params": {"item_name": "iron_chestplate"}, "until": {"slots": {"armor.chest": "iron_chestplate"}}},
+      {"name": "equip", "params": {"item_name": "iron_leggings"}, "until": {"slots": {"armor.legs": "iron_leggings"}}},
+      {"name": "equip", "params": {"item_name": "iron_boots"}, "until": {"slots": {"armor.feet": "iron_boots"}}}
+    ] }
+  ],
+  "diamonds": [
+    { "plan": "digTunnel", "sight": "honest", "steps": [
+      {"name": "digTunnel", "params": {"x": "@vein.x", "y": "@vein.y", "z": "@vein.z"}, "until": {"items": {"diamond": 1}}, "tries": 2},
+      {"name": "collectBlocks", "params": {"type": "diamond_ore", "num": 3}, "until": {"items": {"diamond": 3}}}
+    ] },
+    { "plan": "v0.2.0", "steps": [
+      {"name": "collectBlocks", "params": {"type": "diamond_ore", "num": 3}, "until": {"items": {"diamond": 3}}}
+    ] }
+  ],
+  "obsidian_make": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "useOn", "params": {"tool_name": "water_bucket", "target": {"block_type": "lava"}}, "when": {"items": {"water_bucket": 1}}},
+      {"name": "useOn", "params": {"tool_name": "bucket", "target": {"block_type": "water"}}, "until": {"items": {"water_bucket": 1}}, "when": {"items": {"bucket": 1}}}
+    ] }
+  ],
+  "flint": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "collectBlocks", "params": {"type": "gravel", "num": 6}, "until": {"items": {"flint": 1}}, "tries": 10},
+      {"name": "craftRecipe", "params": {"recipe_name": "flint_and_steel", "num": 1}, "until": {"items": {"flint_and_steel": 1}}}
+    ] }
+  ],
+  "fortress": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "goTo", "params": {"target": {"block_type": "nether_bricks"}, "closeness": 3, "open": true}},
+      {"name": "goTo", "params": {"target": {"block_loc": "@deck"}, "closeness": 1, "open": true}}
+    ] }
+  ],
+  "blaze_rods": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "blaze"}, "num": 2}, "until": {"items": {"blaze_rod": 6}}, "tries": 12}
+    ] }
+  ],
+  "eyes": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "craftRecipe", "params": {"recipe_name": "blaze_powder", "num": 2}, "until": {"items": {"blaze_powder|ender_eye": 1}}},
+      {"name": "craftRecipe", "params": {"recipe_name": "ender_eye", "num": 3}, "until": {"items": {"ender_eye": 3}}}
+    ] }
+  ],
+  "caged_crystal": [
+    { "plan": "v0.2.0", "steps": [
+      {"name": "attack", "params": {"target": {"entity_type": "end_crystal"}, "num": 1}},
+      {"name": "goTo", "params": {"target": {"block_loc": "@top"}, "closeness": 2}},
+      {"name": "attack", "params": {"target": {"entity_type": "end_crystal"}, "num": 1}}
+    ] }
+  ]
+}

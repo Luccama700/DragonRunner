@@ -1,7 +1,18 @@
 import * as skills from '../library/skills.js';
+import * as mc from '../../utils/mcdata.js';
+import { ONE_BY_ONE } from '../library/nether.js';
+import { craftForEyes } from '../library/make_eyes.js';
 import settings from '../settings.js';
 import { serverProxy } from '../mindserver_proxy.js';
-import { resolveTarget, findTarget, CHEST, FURNACE, BED, ATTACKED, VILLAGER, USED_ON, DESTINATION, LOOKED_AT, FOLLOWED } from './target.js';
+import { endActions } from './end.js';
+import { startActions } from './start.js'; // (r4)
+import { resolveTarget, findTarget, knowsOfAny, CHEST, FURNACE, BED, ATTACKED, VILLAGER, USED_ON, DESTINATION, LOOKED_AT, FOLLOWED } from './target.js';
+
+const LONGEST_STAY = 600;
+/** How long a stay is to be. With a goal on nobody comes to end one for ever, and the model is not asked again until it is over. */
+export function longestStay(agent, seconds) {
+    return agent.self_prompter.isActive() && (seconds < 0 || seconds > LONGEST_STAY) ? LONGEST_STAY : seconds;
+}
 
 function runAsAction (actionFn, resume = false, timeout = -1) {
     let actionLabel = null;  // Will be set on first use
@@ -14,29 +25,37 @@ function runAsAction (actionFn, resume = false, timeout = -1) {
         }
 
         const actionFnWithAgent = async () => {
-            await actionFn(agent, ...args);
+            return await actionFn(agent, ...args); // false when it did not do what it was asked
         };
         const code_return = await agent.actions.runAction(`action:${actionLabel}`, actionFnWithAgent, { timeout, resume });
         if (code_return.interrupted && !code_return.timedout)
-            return;
+            return `${actionLabel} was INTERRUPTED before it finished (by a reflex, a death or another command). ${soFar(code_return)}Check your state before going on.`;
         return code_return.message;
     }
 
     return wrappedAction;
 }
 
-/** Runs fn for each item of an items-and-counts param, one after another, until interrupted. */
+/** What an action that was cut short had reported by then, for the model. */
+function soFar(code_return) {
+    const output = code_return?.message?.trim();
+    return output ? `How far it got: ${output}\n` : '';
+}
+
+/** Runs fn for each item of an items-and-counts param, one after another, until interrupted. False if one of them was. */
 async function forEachItem(agent, items, fn) {
+    let ok = true;
     for (const [item_name, num] of Object.entries(items)) {
         if (agent.bot.interrupt_code) break;
-        await fn(item_name, num);
+        if (await fn(item_name, num) === false) ok = false;
     }
+    return ok;
 }
 
 export const actionsList = [
     {
         name: '!newAction',
-        description: 'Perform new and unknown custom behaviors that are not available as a command.', 
+        description: 'Perform new and unknown custom behaviors that are not available as a command. In a list it is the last one: what comes after it is not run.',
         params: {
             'prompt': { type: 'string', description: 'A short, simple description for the desired action. ' }
         },
@@ -54,8 +73,8 @@ export const actionsList = [
                     result = 'Error generating code: ' + e.toString();
                 }
             };
-            await agent.actions.runAction('action:newAction', actionFn, {timeout: settings.code_timeout_mins});
-            return result;
+            const code_return = await agent.actions.runAction('action:newAction', actionFn, {timeout: settings.code_timeout_mins});
+            return result || `Your code was INTERRUPTED before it finished (by a reflex, a death or another command). What it did until then has happened. ${soFar(code_return)}Check your state before going on.`;
         }
     },
     {
@@ -101,27 +120,59 @@ export const actionsList = [
     },
     {
         name: '!goTo',
-        description: 'Go to a target: a player, the nearest entity or block of a type, one entity by its id, or the block at a position.',
+        description: 'Go to a target: a player, the nearest entity or block of a type, one entity by its id, or the block at a position. In the overworld also a far one: over land in one go.',
         params: {
             'target': DESTINATION,
             'closeness': {type: 'float', description: 'How close to get to it.', domain: [0, Infinity], optional: true, default: 3},
-            'search_range': { type: 'float', description: 'How far to look for the nearest entity or block of a type.', domain: [10, 512, '[]'], optional: true, default: 64 }
+            'search_range': { type: 'float', description: 'How far to look for the nearest entity or block of a type.', domain: [10, 512, '[]'], optional: true, default: 64 },
+            'open': { type: 'boolean', description: 'In the Nether, let the way leave the closed tunnel you are in for the open. Left false, a goTo that starts in a tunnel keeps to it, and when the way leaves it says so at once and does not go. True also lets it take a way right beside or over lava, when there is no other.', optional: true, default: false }
         },
-        perform: runAsAction(async (agent, target, closeness, range) => {
+        perform: runAsAction(async (agent, target, closeness, range, open) => {
             const bot = agent.bot;
-            if (target.player) return await skills.goToPlayer(bot, target.player, closeness);
-            if (target.block_type) return await skills.goToNearestBlock(bot, target.block_type, closeness, range);
-            if (target.entity_type) return await skills.goToNearestEntity(bot, target.entity_type, closeness, range);
-            // a position is gone to as it is: the block there may be too far away to see yet
-            if (target.block_loc) {
-                const [x, y, z] = target.block_loc;
-                return await skills.goToPosition(bot, x + 0.5, y, z + 0.5, closeness); // the middle of the block
+            // (r3) while this runs the walk keeps to a Nether tunnel unless open, and stops when health falls low from a
+            // hurt (see withCare in skills.js), whatever the target is
+            bot.goto_command = { open: !!open };
+            try {
+                if (target.player) {
+                    return await skills.goToPlayer(bot, target.player, closeness).catch(err => {
+                        if (err.name !== 'LeavesTunnel' && err.name !== 'BrokeOff') throw err;
+                        skills.log(bot, err.name === 'BrokeOff' ? `Stopped the walk: ${err.message}.` : err.message);
+                        return false;
+                    });
+                }
+                if (target.block_type) return await skills.goToNearestBlock(bot, target.block_type, closeness, range, !!open);
+                if (target.entity_type) return knowsOfAny(bot, target.entity_type) && await skills.goToNearestEntity(bot, target.entity_type, closeness, range);
+                // a position is gone to as it is: the block there may be too far away to see yet
+                if (target.block_loc) {
+                    const [x, y, z] = target.block_loc;
+                    return await skills.goToPosition(bot, x + 0.5, y, z + 0.5, closeness, !!open); // the middle of the block
+                }
+                const found = findTarget(agent, target, DESTINATION);
+                if (!found) return false;
+                const { x, y, z } = found.entity.position;
+                skills.log(bot, `Going to ${found.entity.name} (entity ${found.entity.id}) at (${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)}).`);
+                return await skills.goToPosition(bot, x, y, z, closeness, !!open);
+            } finally {
+                bot.goto_command = null;
             }
-            const found = findTarget(agent, target, DESTINATION);
-            if (!found) return;
-            const { x, y, z } = found.entity.position;
-            skills.log(bot, `Going to ${found.entity.name} (entity ${found.entity.id}) at (${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)}).`);
-            await skills.goToPosition(bot, x, y, z, closeness);
+        })
+    },
+    {
+        name: '!goToPlace',
+        description: 'Go to a remembered place by its name, as the facts in your notes list them: one from rememberPlace, or like portal_1, chest_2, bed or death_3. It must be in the dimension you are in.',
+        params: {
+            'name': { type: 'string', description: 'The name of the place.' },
+            'closeness': {type: 'float', description: 'How close to get to it.', domain: [0, Infinity], optional: true, default: 2}
+        },
+        perform: runAsAction(async (agent, name, closeness) => {
+            const bot = agent.bot, place = agent.bank.find(name);
+            if (!place) { skills.log(bot, `There is no place called ${name}. ${agent.bank.names()}`); return false; }
+            if (place.dimension !== bot.game.dimension) {
+                const portals = agent.bank.ofKind('portal').filter(portal => portal.dimension === bot.game.dimension && portal.leads?.dimension === place.dimension);
+                skills.log(bot, `${place.name} is in ${place.dimension} and you are in ${bot.game.dimension}. ${portals.length ? `${portals.map(portal => `${portal.name} at (${portal.x}, ${portal.y}, ${portal.z})`).join(' and ')} leads there` : 'You know no portal here that leads there'}.`);
+                return false;
+            }
+            return await skills.goToPosition(bot, place.x + 0.5, place.y, place.z + 0.5, closeness);
         })
     },
     {
@@ -136,7 +187,7 @@ export const actionsList = [
             const bot = agent.bot;
             if (target.player) return await skills.followPlayer(bot, target.player, follow_dist, seconds);
             const first = findTarget(agent, target, FOLLOWED);
-            if (!first) return;
+            if (!first) return false;
             // one entity by its id is followed until it is gone. The nearest of a type: when that one is lost, the nearest again
             let entity = first.entity;
             const find = () => {
@@ -147,7 +198,7 @@ export const actionsList = [
                 entity = again.entity;
                 return entity;
             };
-            await skills.followEntity(bot, find, follow_dist, seconds);
+            return await skills.followEntity(bot, find, follow_dist, seconds);
         })
     },
     {
@@ -155,7 +206,7 @@ export const actionsList = [
         description: 'Move away from the current location in any direction by a given distance.',
         params: {'distance': { type: 'float', description: 'The distance to move away.', domain: [0, Infinity] }},
         perform: runAsAction(async (agent, distance) => {
-            await skills.moveAway(agent.bot, distance);
+            return await skills.moveAway(agent.bot, distance);
         })
     },
     {
@@ -166,7 +217,7 @@ export const actionsList = [
             'items': { type: 'ItemCounts', description: 'The items to give and how many of each, like {"stone": 10, "stick": 2}.' }
         },
         perform: runAsAction(async (agent, player_name, items) => {
-            await forEachItem(agent, items, (item_name, num) => skills.giveToPlayer(agent.bot, item_name, player_name, num));
+            return await forEachItem(agent, items, (item_name, num) => skills.giveToPlayer(agent.bot, item_name, player_name, num));
         })
     },
     {
@@ -174,15 +225,16 @@ export const actionsList = [
         description: 'Eat/drink the given item.',
         params: {'item_name': { type: 'ItemName', description: 'The name of the item to consume.' }},
         perform: runAsAction(async (agent, item_name) => {
-            await skills.consume(agent.bot, item_name);
+            // not hungry is what it was given for: the rest of a list does not hang on the bite
+            return await skills.consume(agent.bot, item_name) || (!agent.bot.interrupt_code && agent.bot.food >= 20);
         })
     },
     {
         name: '!equip',
-        description: 'Equip the given item.',
+        description: 'Equip the given item. Commands that dig or fight choose their own tool or weapon, so this does not spare a good one.',
         params: {'item_name': { type: 'ItemName', description: 'The name of the item to equip.' }},
         perform: runAsAction(async (agent, item_name) => {
-            await skills.equip(agent.bot, item_name);
+            return await skills.equip(agent.bot, item_name);
         })
     },
     {
@@ -194,8 +246,8 @@ export const actionsList = [
         },
         perform: runAsAction(async (agent, items, chest) => {
             const found = chest ? findTarget(agent, chest, CHEST) : {};
-            if (!found) return;
-            await forEachItem(agent, items, (item_name, num) => skills.putInChest(agent.bot, item_name, num, found.block));
+            if (!found) return false;
+            return await forEachItem(agent, items, (item_name, num) => skills.putInChest(agent.bot, item_name, num, found.block));
         })
     },
     {
@@ -207,8 +259,8 @@ export const actionsList = [
         },
         perform: runAsAction(async (agent, items, chest) => {
             const found = chest ? findTarget(agent, chest, CHEST) : {};
-            if (!found) return;
-            await forEachItem(agent, items, (item_name, num) => skills.takeFromChest(agent.bot, item_name, num, found.block));
+            if (!found) return false;
+            return await forEachItem(agent, items, (item_name, num) => skills.takeFromChest(agent.bot, item_name, num, found.block));
         })
     },
     {
@@ -217,21 +269,38 @@ export const actionsList = [
         params: { 'chest': CHEST },
         perform: runAsAction(async (agent, chest) => {
             const found = chest ? findTarget(agent, chest, CHEST) : {};
-            if (!found) return;
-            await skills.viewChest(agent.bot, found.block);
+            if (!found) return false;
+            return await skills.viewChest(agent.bot, found.block);
+        })
+    },
+    {
+        name: '!recoverItems',
+        description: 'After a death: go back for what you dropped, pick it all up and put the armour on. Judges first whether it is worth it. Give it again if something interrupted it.',
+        params: {
+            'force': { type: 'boolean', description: 'Go even when it is judged not worth it.', optional: true, default: false }
+        },
+        perform: runAsAction(async (agent, force) => {
+            return await skills.recoverItems(agent.bot, force);
+        }, false, 10)
+    },
+    {
+        name: '!bankItems',
+        description: 'Put what must not be lost in the nearest known chest, or in a new one placed here. Worth it where a chest is on your way or you leave things behind for good, not as a detour. The belongings command says what is in which chest.',
+        params: {
+            'items': { type: 'ItemCounts', description: 'What to put away and how many of each, like {"blaze_rod": 5}. All rods, pearls, eyes, diamonds, obsidian and netherite if left out.', optional: true }
+        },
+        perform: runAsAction(async (agent, items) => {
+            return await skills.bankItems(agent.bot, items ?? null);
         })
     },
     {
         name: '!discard',
-        description: 'Discard items from the inventory.',
+        description: 'Throw items away from where you stand. For five minutes you do not pick up that kind by yourself again. In a closed cell or tunnel they are shut in the wall.',
         params: {
             'items': { type: 'ItemCounts', description: 'The items to discard and how many of each, like {"dirt": 64, "rotten_flesh": 3}.' }
         },
         perform: runAsAction(async (agent, items) => {
-            const start_loc = agent.bot.entity.position;
-            await skills.moveAway(agent.bot, 5);
-            await forEachItem(agent, items, (item_name, num) => skills.discard(agent.bot, item_name, num));
-            await skills.goToPosition(agent.bot, start_loc.x, start_loc.y, start_loc.z, 0);
+            return await skills.throwAway(agent.bot, items);
         })
     },
     {
@@ -239,11 +308,59 @@ export const actionsList = [
         description: 'Collect the nearest blocks of a given type.',
         params: {
             'type': { type: 'BlockName', description: 'The block type to collect.' },
-            'num': { type: 'int', description: 'The number of blocks to collect.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 }
+            'num': { type: 'int', description: 'The number of blocks to collect.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 },
+            'max_seconds': { type: 'int', description: 'Stop after this many seconds and say what was collected. If left out, 120 in the Nether and 540 elsewhere.', domain: [10, 540, '[]'], optional: true }
         },
-        perform: runAsAction(async (agent, type, num) => {
-            await skills.collectBlock(agent.bot, type, num);
+        perform: runAsAction(async (agent, type, num, max_seconds) => {
+            const ok = await skills.collectBlock(agent.bot, type, num, null, max_seconds);
+            const got = [...agent.bot.output.matchAll(/Collected (\d+) /g)].at(-1); // some, but fewer than asked for, is not done
+            // a few short of a big number is near enough for the rest of a list to go on: a craft says itself what it lacks
+            return ok && !(got && Number(got[1]) < num * 0.75);
         }, false, 10) // 10 minute timeout
+    },
+    {
+        name: '!gatherLeaves',
+        description: 'Cut leaves off the trees around with shears (made of 2 iron ingots when you carry none) and pick them up: blocks for tunnels, bridges and pillars that cost no pickaxe, 128 in under a minute. Be among trees. They burn, so what is built near lava, fire or blazes and in the End still takes stone by itself: keep a stack of it.',
+        params: {
+            'num': { type: 'int', description: 'How many. One pair of shears cuts 238.', domain: [1, 1024, '[]'], optional: true, default: 128 },
+            'max_minutes': { type: 'float', description: 'After how many minutes to stop.', domain: [0.5, 9, '[]'], optional: true, default: 3 },
+        },
+        perform: runAsAction(async (agent, num, max_minutes) => { return await skills.gatherLeaves(agent.bot, num, max_minutes); }, false, 10)
+    },
+    {
+        name: '!collectObsidian',
+        description: 'Collect obsidian without losing drops to lava: ready-made, or made from a lava pool with your water bucket. Needs a diamond pickaxe, about 10 s a block.',
+        params: { 'num': { type: 'int', description: 'How many. A Nether portal takes 10.', domain: [1, 64, '[]'], optional: true, default: 10 } },
+        perform: runAsAction(async (agent, num) => {
+            return await skills.collectObsidian(agent.bot, num);
+        }, false, 15)
+    },
+    {
+        name: '!buildNetherPortal',
+        description: 'Build and light a Nether portal in a safe place near you, from 10 obsidian: the sure way is a diamond pickaxe and collectObsidian first. With fewer it tries to cast one from a lava pool, to which it goes when one is within about 128 blocks. That often does not work out, and for it you need a water bucket, an empty bucket or more and 25 cobblestone. Needs flint and steel, or flint and an iron ingot.',
+        params: {},
+        perform: runAsAction(async (agent) => {
+            return await skills.buildNetherPortal(agent.bot);
+        }, false, 10)
+    },
+    {
+        name: '!enterNetherPortal',
+        description: 'Go through the lit Nether portal that is near, either way, and wait for the other side. Bring into the Nether: a shield, 2 iron ingots and a crafting table for new ones, iron chestplate, leggings too if the iron for them was found, gold boots, an iron sword and a stone one, an iron pickaxe, six stone ones and 8 sticks for more (it wears out two or three in ten minutes over there), blocks and 15 cooked meals; once the portal is lit go through with what you have, never up to the land for more: with fewer than 12 food is a job over there, hoglins: before the rods when no fortress is known or you have under 3 meals, and after them when a fortress is within about 150 blocks. Only with not one meal getReadyForNether goes up for food first. When getReadyForNether says READY you have what it takes: never go back for more iron, with something missing neither. Where both ends are is remembered. From far off, nether with the job portal walks back to it first.',
+        params: {},
+        perform: runAsAction(async (agent) => {
+            return await skills.enterNetherPortal(agent.bot); // memory_bank.js writes down where both ends are
+        }, false, 3)
+    },
+    {
+        name: '!getFlint',
+        description: 'Get flint out of gravel you carry: puts it down, digs it and takes the drop until there is enough. About one dig in ten gives a flint and uses that gravel up, the others give the gravel back: one gravel for each flint is enough. Four arrows take one flint, one stick and one feather.',
+        params: {
+            'num': { type: 'int', description: 'How many more flint you want.', domain: [1, 64, '[]'] },
+            'max_seconds': { type: 'int', description: 'Stop after this many seconds.', domain: [10, 300, '[]'], optional: true, default: 90 }
+        },
+        perform: runAsAction(async (agent, num, max_seconds) => {
+            return await skills.flintFromGravel(agent.bot, num, max_seconds);
+        })
     },
     {
         name: '!craftRecipe',
@@ -253,12 +370,14 @@ export const actionsList = [
             'num': { type: 'int', description: 'The number of times to craft the recipe. This is NOT the number of output items, as it may craft many more items depending on the recipe.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 }
         },
         perform: runAsAction(async (agent, recipe_name, num) => {
-            await skills.craftRecipe(agent.bot, recipe_name, num);
+            // (r4) for these there is no way back to get more: a craft of their own that throws none on the ground
+            const made = /^(ender_eye|blaze_powder)$/.test(recipe_name) ? await craftForEyes(agent.bot, recipe_name, num) : null;
+            return made ?? await skills.craftRecipe(agent.bot, recipe_name, num);
         })
     },
     {
         name: '!smeltItem',
-        description: 'Smelt the given item the given number of times, in the nearest furnace or the one given. Places a furnace you carry if there is none near.',
+        description: 'Smelt the given item the given number of times, in the nearest furnace or the one given, and STAND there until it is done: 10 seconds an item. For more than one or two use startSmelting. Places a furnace you carry if there is none near.',
         params: {
             'item_name': { type: 'ItemName', description: 'The name of the input item to smelt.' },
             'num': { type: 'int', description: 'The number of times to smelt the item.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 },
@@ -266,8 +385,33 @@ export const actionsList = [
         },
         perform: runAsAction(async (agent, item_name, num, furnace) => {
             const found = furnace ? findTarget(agent, furnace, FURNACE) : {};
-            if (!found) return;
-            await skills.smeltItem(agent.bot, item_name, num, found.block);
+            if (!found) return false;
+            return await skills.smeltItem(agent.bot, item_name, num, found.block);
+        })
+    },
+    {
+        name: '!startSmelting',
+        description: 'Load a furnace and leave it: done in seconds, and it smelts by itself while you do other things within about 80 blocks. The stats show your furnaces at work, you are told when one is done, and collectSmelted fetches it. What is in a furnace is safe if you die. Uses free furnaces near you, then furnaces you carry, and picks the fuel itself.',
+        params: {
+            'item_name': { type: 'ItemName', description: 'The name of the input item to smelt.' },
+            'num': { type: 'int', description: 'How many to smelt.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 },
+            'spread': { type: 'int', description: 'Over how many furnaces to share them out. 16 items take 160 s in one, 40 s in four.', domain: [1, 16, '[]'], optional: true, default: 1 },
+            'furnace': { ...FURNACE, description: 'Which furnace to fill first. The nearest free one if left out.' }
+        },
+        perform: runAsAction(async (agent, item_name, num, spread, furnace) => {
+            const found = furnace ? findTarget(agent, furnace, FURNACE) : {};
+            if (!found) return false;
+            return await skills.startSmelting(agent.bot, item_name, num, spread, found.block);
+        })
+    },
+    {
+        name: '!collectSmelted',
+        description: 'Go to your furnaces that are done, wherever they are in this dimension, and take what they made, along with the furnaces you had put down for it. With a furnace given, take what that one has made so far and let it go on.',
+        params: { 'furnace': { ...FURNACE, description: 'Which furnace. All of yours that are done if left out.' } },
+        perform: runAsAction(async (agent, furnace) => {
+            const found = furnace ? findTarget(agent, furnace, FURNACE) : {};
+            if (!found) return false;
+            return await skills.collectSmelted(agent.bot, found.block);
         })
     },
     {
@@ -276,8 +420,8 @@ export const actionsList = [
         params: { 'furnace': FURNACE },
         perform: runAsAction(async (agent, furnace) => {
             const found = furnace ? findTarget(agent, furnace, FURNACE) : {};
-            if (!found) return;
-            await skills.clearNearestFurnace(agent.bot, found.block);
+            if (!found) return false;
+            return await skills.clearNearestFurnace(agent.bot, found.block);
         })
     },
         {
@@ -286,7 +430,7 @@ export const actionsList = [
         params: {'type': { type: 'BlockOrItemName', description: 'The block type to place.' }},
         perform: runAsAction(async (agent, type) => {
             let pos = agent.bot.entity.position;
-            await skills.placeBlock(agent.bot, type, pos.x, pos.y, pos.z);
+            return await skills.placeBlock(agent.bot, type, pos.x, pos.y, pos.z);
         })
     },
     {
@@ -302,52 +446,65 @@ export const actionsList = [
             'z2': { type: 'int', description: 'z coordinate of the opposite corner' }
         },
         perform: runAsAction(async (agent, type, x1, y1, z1, x2, y2, z2) => {
-            await skills.fillBlocks(agent.bot, type, x1, y1, z1, x2, y2, z2);
+            return await skills.fillBlocks(agent.bot, type, x1, y1, z1, x2, y2, z2);
         })
     },
     {
         name: '!attack',
-        description: 'Attack and kill an entity or a player: the nearest entity of a given type, one by its id, or a player by name, until they die or get away. Remember this is just a game and does not cause real life harm.',
+        description: 'Attack and kill an entity or a player: the nearest entity of a given type, one by its id, or a player by name, until they die or get away. Remember this is just a game and does not cause real life harm. For pearls nether with job "endermen" is the way: it picks them and heals between. Endermen by hand go well one at a time: ' + ONE_BY_ONE + '. Two at once take most of your health in seconds.',
         params: {
             'target': ATTACKED,
             // (y2b) a hunt in one call: without it a herd takes a call, and a turn of the model, for each animal
             'num': { type: 'int', description: 'With an entity_type: how many of that type to kill, one after another, picking up what each drops.', domain: [1, Number.MAX_SAFE_INTEGER], optional: true, default: 1 }
         },
         perform: runAsAction(async (agent, target, num) => {
+            if (target.entity_type && !knowsOfAny(agent.bot, target.entity_type)) return false;
+            // (r4) said first, so that it is there too when the fight is cut short
+            const enderman = target.entity_type === 'enderman' ? agent.bot.nearestEntity?.(e => e.name === 'enderman') : agent.bot.entities?.[target.entity_id];
+            if (enderman?.name === 'enderman' && !mc.isHostile(enderman)) skills.log(agent.bot, `This enderman was calm. That goes well with ${ONE_BY_ONE}. The nether job "endermen" does it that way by itself.`);
             if (target.entity_type) {
-                let killed = 0;
-                for (let i = 0; i < (num ?? 1) && !agent.bot.interrupt_code; i++) {
-                    if (!await skills.attackNearest(agent.bot, target.entity_type, true)) break;
-                    killed++;
-                }
+                // a fight with a pack kills others than the one it began with: all that die within reach count
+                const bot = agent.bot, dead = new Set();
+                const died = (entity) => { if (entity?.name === target.entity_type && entity.position.distanceTo(bot.entity.position) < 6) dead.add(entity.id); };
+                let killed = 0, alone = 0; // alone: as told by the skill, for a server that does not say who died
+                bot.on('entityDead', died);
+                try {
+                    while (killed < (num ?? 1) && !bot.interrupt_code) {
+                        const ok = await skills.attackNearest(bot, target.entity_type, true);
+                        if (ok) alone++;
+                        killed = Math.max(alone, dead.size);
+                        if (!ok) break;
+                    }
+                } finally { bot.removeListener('entityDead', died); }
                 if ((num ?? 1) > 1) skills.log(agent.bot, `Killed ${killed} of the ${num} ${target.entity_type} asked for.`);
-                return;
+                return killed > 0; // fewer than asked for is said, and is no reason to drop the rest of a list
             }
             const found = findTarget(agent, target, ATTACKED);
-            if (!found) return;
-            if (found.entity.type === 'player') await skills.attackEntity(agent.bot, found.entity, true);
-            else await skills.attackNearest(agent.bot, found.entity.name, true, found.entity);
+            // one that is gone is no danger any more, and what it dropped is not what the rest of a list hangs on
+            if (!found) return target.entity_id !== undefined;
+            if (found.entity.type === 'player') return await skills.attackEntity(agent.bot, found.entity, true);
+            return await skills.attackNearest(agent.bot, found.entity.name, true, found.entity);
         })
     },
     {
         name: '!goToBed',
-        description: 'Go to a bed and sleep: the nearest, or the one given.',
+        description: 'Go to a bed and sleep: the nearest, or the one given. By day it sets your respawn point there and does not sleep, and within half a minute of the time to sleep it waits for it.',
         params: { 'bed': BED },
         perform: runAsAction(async (agent, bed) => {
             const found = bed ? findTarget(agent, bed, BED) : {};
-            if (!found) return;
-            await skills.goToBed(agent.bot, found.block);
+            if (!found) return false;
+            return await skills.goToBed(agent.bot, found.block);
         })
     },
     {
         name: '!stay',
         description: 'Stay in the current location. You still defend yourself and avoid danger, which ends the stay, and you pick up items dropped near you. It is not a way to rest or heal.',
         params: {
-            'seconds': { type: 'int', description: 'The number of seconds to stay. -1 for forever.', domain: [-1, Number.MAX_SAFE_INTEGER] },
-            'strict': { type: 'boolean', description: 'Stay no matter what: pauses all modes, so you will not defend yourself, avoid danger or pick anything up. Only somewhere safe.', optional: true, default: false },
+            'seconds': { type: 'int', description: 'The number of seconds to stay. -1 for forever, which is ten minutes while you have a goal.', domain: [-1, Number.MAX_SAFE_INTEGER] },
+            'strict': { type: 'boolean', description: 'Stay no matter what: pauses all modes, so you will not defend yourself, flee or pick anything up. Only drowning, lava and fire still end it. Only somewhere safe.', optional: true, default: false },
         },
         perform: runAsAction(async (agent, seconds, strict) => {
-            await skills.stay(agent.bot, seconds, strict);
+            return await skills.stay(agent.bot, longestStay(agent, seconds), strict);
         })
     },
     {
@@ -365,7 +522,7 @@ export const actionsList = [
             return `Mode ${mode_name} is already ${on ? 'on' : 'off'}.`;
             modes.setOn(mode_name, on);
             serverProxy.reportModes(modes.getList()); // kept by the MindServer: a restart starts from it
-            return `Mode ${mode_name} is now ${on ? 'on' : 'off'}.`;
+            return `Mode ${mode_name} is now ${on ? 'on' : 'off'}.${modes.whatStays(mode_name, on)}`;
         }
     },
     {
@@ -392,8 +549,8 @@ export const actionsList = [
         params: {'villager': VILLAGER},
         perform: runAsAction(async (agent, villager) => {
             const found = findTarget(agent, villager, VILLAGER);
-            if (!found) return;
-            await skills.showVillagerTrades(agent.bot, found.entity.id);
+            if (!found) return false;
+            return await skills.showVillagerTrades(agent.bot, found.entity.id);
         })
     },
     {
@@ -406,8 +563,8 @@ export const actionsList = [
         },
         perform: runAsAction(async (agent, villager, index, count) => {
             const found = findTarget(agent, villager, VILLAGER);
-            if (!found) return;
-            await skills.tradeWithVillager(agent.bot, found.entity.id, index, count);
+            if (!found) return false;
+            return await skills.tradeWithVillager(agent.bot, found.entity.id, index, count);
         })
     },
     {
@@ -496,15 +653,44 @@ export const actionsList = [
         description: 'Digs down a specified distance. Will stop if it reaches lava, water, or a fall of >=4 blocks below the bot.',
         params: {'distance': { type: 'int', description: 'Distance to dig down', domain: [1, Number.MAX_SAFE_INTEGER] }},
         perform: runAsAction(async (agent, distance) => {
-            await skills.digDown(agent.bot, distance)
+            return await skills.digDown(agent.bot, distance)
         })
     },
+    {
+        name: '!digStairs',
+        description: 'Dig a staircase through rock to a height, down or up, that can be walked again both ways. Goes around lava, water, caves and gravel or closes them off, puts up torches if you have any, and reports how far it got. Up again it takes the stairs that are there. Bring a pickaxe and some cobblestone. Safer than digDown and no code needed. Give it again to go on from where it stopped.',
+        params: {
+            'y': { type: 'int', description: 'The height to stand at in the end, like -54 for diamonds.', domain: [-64, 320] },
+            'direction': { type: 'string', description: 'The side to dig to: north, south, east or west. Whichever is best if left out.', optional: true },
+        },
+        perform: runAsAction(async (agent, y, direction) => {
+            return await skills.digStairs(agent.bot, y, direction);
+        })
+    },
+    {
+        name: '!digTunnel',
+        description: 'Dig a tunnel, 1 wide and 2 high, to a point, with stairs where it goes up or down. Goes around lava, water and gravel or closes them off, bridges gaps, and reports how far it got. The tunnel is open unless you ask for sealed. A sealed tunnel is closed on every side as it goes. It is for solid rock, for getting away from a fight, or to make a cell to eat or fight in: NOT the way to travel in the Nether. Through open air it lays about 6 blocks a step and wears out the pickaxes, and it does not start where the way is mostly open. Over open ground walk or sprint with the shield in hand; over a gap or lava bridge with ONE block under your feet, no sides and no roof (a walk lays it, and stops by itself while a mob that strikes is within 8 blocks). A ghast is no reason for a tunnel or a cell: its fireball is hit back by reflex. Give it again to go on from where it stopped.',
+        params: {
+            'x': { type: 'int', description: 'The x coordinate to stand at in the end.' },
+            'y': { type: 'int', description: 'The y coordinate to stand at in the end.', domain: [-64, 320] },
+            'z': { type: 'int', description: 'The z coordinate to stand at in the end.' },
+            'sealed': { type: 'boolean', description: 'sealed: only to get away from something, or to sit in. It takes about 6 blocks a step in the open. Left out, the tunnel is open, in the Nether too.', optional: true },
+        },
+        perform: runAsAction(async (agent, x, y, z, sealed) => {
+            // (r4) through the open it is a walk: said, and nothing dug. Only for the player's own command
+            const walk = sealed === true ? skills.walkNotTunnel(agent.bot, x, y, z, sealed) : null;
+            if (walk) { skills.log(agent.bot, walk); return false; }
+            return await skills.digTunnel(agent.bot, x, y, z, sealed);
+        })
+    },
+    ...startActions(runAsAction), // (r4)
+    ...endActions(runAsAction),
     {
         name: '!goToSurface',
         description: 'Moves the bot to the highest block above it (usually the surface).',
         params: {},
         perform: runAsAction(async (agent) => {
-            await skills.goToSurface(agent.bot);
+            return await skills.goToSurface(agent.bot);
         })
     },
     {
@@ -516,11 +702,48 @@ export const actionsList = [
         },
         perform: runAsAction(async (agent, tool_name, target) => {
             // the nearest of a type is found by the skill, which knows to take a liquid from its source
+            if (target?.entity_type && !knowsOfAny(agent.bot, target.entity_type)) return false;
             const type = target?.entity_type ?? target?.block_type;
             if (!target || type) return await skills.useToolOn(agent.bot, tool_name, type ?? 'nothing');
             const found = findTarget(agent, target, USED_ON);
-            if (!found) return;
-            await skills.useToolOn(agent.bot, tool_name, '', found);
+            if (!found) return false;
+            return await skills.useToolOn(agent.bot, tool_name, '', found);
+        })
+    },
+    {
+        name: '!nether',
+        description: 'Do one of the big jobs of the Nether with a ready routine. Bring: a shield in the off hand and 2 iron ingots for new ones (one lasts for 6 to 8 endermen; a new one takes 1 ingot and 6 planks of one kind, which warped stems make), a crafting table, iron chestplate, leggings too if the iron for them was found, gold boots against piglins, an iron sword (it lasts 250 blows, and the hunt for the pearls alone takes about 200) and a stone one, an iron pickaxe, six stone ones, and 8 sticks and 15 cobblestone or blackstone for more (netherrack makes none), blocks (netherrack from solid rock, or cobblestone; nether bricks only by the blazes, and never out of your own tunnel or cell) and 15 cooked meals (that hunt eats most of them). A helmet is not needed, and no iron is worth a way back home. A closed way is only to get away from something or to sit in: it takes no blocks through rock and about 6 a step through open air. Blocks are stocked once, and again only under 40; a job says so before it starts when it has too few. Jobs: '
+            + '"find_fortress", "find_warped_forest", "find_crimson_forest": an open walk until one is in sight, call again to go on. Another place seen on the way is kept and told. '
+            + '"blazes": blaze rods. Best given with a blaze spawner in sight and within 64 blocks (a far fortress may be approached on foot to 40): it goes there by a closed tunnel and fights from a closed cell that opens one block only while a blaze is in reach. A crowd of blazes is no hindrance. Heals by itself and ends closed in. About half the blazes drop a rod. 7 rods are enough for the 14 eyes, never more: it stops there by itself, with powder, eyes and the chests you know counted. Give it time (seconds=600 or more). Then do not stay at the spawner: out of sight of the blazes by the shortest safe way, walking where nothing hostile is near and closed in only while something is after you, heal there, and on to the endermen in the warped forest with the rods on you, no way back to a chest. '
+            + '"endermen": ender pearls, 14 in all and never more: it stops there by itself, with eyes and the chests you know counted. Call it IN the warped forest, down among the endermen, not from a cliff over them. It goes from one to the next by itself: one that stands alone on firm ground with the sword and the shield, two or more together, or with food short, from a stand they can not get into, and heals closed in between. Pearls and rods stay on you, no chest is needed (bank=true puts them in one you carry). About half drop a pearl. It goes on through the forest by itself and keeps two meals for the way on; with no more than that it needs 16 health and goes from stands alone. When nobody is left to be got at it says so and ends. '
+            + '"hoglins": raw porkchops, in a crimson forest, at 18 health with the shield: the way to food in the Nether. Cook them (never throw away your one furnace and the coal), or eat them raw for a quarter of the healing. "barter": give gold ingots to piglins. "portal": back to the known portal and through it, or, when its obsidian is in your bag, one built where you stand. With a diamond pickaxe on you the first job you give beside the portal you came in by takes ten obsidian out of its frame first, closed in, about two minutes: that portal is gone then, and you carry the next one. '
+            + '"stronghold": from the last pearl to the stronghold, much quicker than home first and over land (seconds=900). With 7 rods, 14 pearls, 10 obsidian, flint and steel and a diamond pickaxe on you it builds a portal near where you stand, throws the eyes outside and walks to the stronghold from there, all in one call: you do not come home on the way. Without the obsidian it goes home by the known portal and throws the eyes there. When it stops on the way, call it again: it goes on from there.',
+        params: {
+            'job': { type: 'string', description: 'One of the jobs above.' },
+            'num': { type: 'int', description: 'How many more pearls, rods or porkchops to get (never past 14 pearls and 7 rods in all), or how many ingots to spend.', domain: [1, 64, '[]'], optional: true, default: 6 },
+            'seconds': { type: 'int', description: 'The time limit.', domain: [20, 900, '[]'], optional: true, default: 300 },
+            'bank': { type: 'boolean', description: 'Only for "endermen": put pearls and rods in a chest you carry after every few.', optional: true, default: false }
+        },
+        perform: runAsAction(async (agent, job, num, seconds, bank) => {
+            const bot = agent.bot;
+            const jobs = {
+                find_fortress: () => skills.findInNether(bot, 'fortress', seconds),
+                find_warped_forest: () => skills.findInNether(bot, 'warped_forest', seconds),
+                find_crimson_forest: () => skills.findInNether(bot, 'crimson_forest', seconds),
+                endermen: () => skills.huntEndermen(bot, num, seconds, bank),
+                hoglins: () => skills.huntHoglins(bot, num, seconds),
+                blazes: () => skills.undermineBlazes(bot, num, seconds),
+                barter: () => skills.barterWithPiglins(bot, num, '', seconds),
+                portal: () => skills.wayOut(bot),
+                stronghold: () => skills.strongholdThroughNether(bot, seconds),
+            };
+            if (!Object.hasOwn(jobs, job)) {
+                skills.log(bot, `There is no job "${job}". Jobs: ${Object.keys(jobs).join(', ')}.`);
+                return false;
+            }
+            // the obsidian for a second portal, right beside the first: these two see to the frame by themselves
+            if (!['portal', 'stronghold'].includes(job)) { await skills.frameFirst(bot); if (bot.interrupt_code) return false; }
+            return !!await jobs[job]();
         })
     },
 ];

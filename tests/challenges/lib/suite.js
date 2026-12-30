@@ -15,6 +15,8 @@
 //   time          - the time of day its runs are held at, as for /time set: 'noon' (the default), 'midnight', 18000
 //   mob_griefing  - false to stop creepers and the like from breaking blocks (default true)
 //   fatal         - true if dying ends a run as failed, instead of the agent starting again at the start
+//   apart         - true to build every try in a place of its own: an agent also remembers for minutes the blocks it
+//                   could not get, by where they are, and would leave them alone in the next course built there
 //   title         - the heading of its results
 //   evaluated     - false for a suite that evaluate.js must never score (the lab). True if not given
 //   require       - fields every course of the suite must have, over the ones every course needs

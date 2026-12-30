@@ -6,17 +6,20 @@
 
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, rmSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import os from 'os';
 import { Rcon } from '../lib/rcon.js';
 import { Cell, voxelize } from '../lib/cell.js';
-import { Solution, HumanSolution, challenge_root } from '../lib/solution.js';
+import { Solution, HumanSolution, challenge_root, nameSolution } from '../lib/solution.js';
 import { runJob, setupScoreboard, park } from '../lib/job.js';
+import { runScene, resultLine } from '../scenes/run_scene.js';
+import { ScriptedModel } from '../scenes/scripted_model.js';
 import { runMatch, matchesOf, agentsPerSolution } from '../lib/match.js';
 import { loadSuite, getCourses } from '../lib/suite.js';
 import { summarize } from '../lib/report.js';
+import { writeLines } from '../lib/lines.js';
 import { serverNamed, serverNames, startServer, SETUP_HINT } from '../lib/servers.js';
 
 const list = (value) => value ? String(value).split(',').map(s => s.trim()).filter(Boolean) : [];
@@ -43,9 +46,13 @@ const argv = yargs(hideBin(process.argv))
     .option('at', { type: 'string', default: '4000,4000', describe: 'x,z of the first cell. Cells are built in the air from here' })
     .option('y', { type: 'number', default: 230, describe: 'Height the cells are built at. Keep them more than 64 blocks above the ground' })
     .option('slot', { type: 'number', default: 0, describe: 'Give each run.js that runs at the same time its own slot (0, 1, 2, ...), so their cells, ports and agent names stay apart' })
+    .option('mind', { type: 'number', describe: 'The first MindServer port, in place of the one --slot gives. For two runs at the same time on two servers' })
     .option('spacing', { type: 'number', describe: 'For show only: pack the cells with this many blocks between the biggest courses (0 has them touch), in place of 128 from one cell to the next. Agents then see and reach into each other\'s courses, so the scores mean nothing' })
+    .option('sight', { type: 'string', choices: ['honest', 'xray'], describe: 'What agents know of blocks out of sight, over what the suite says. xray without either' })
+    .option('think', { type: 'number', describe: 'Seconds the scripted model of the danger scenes takes for an answer. 1.8 if not given' })
     .option('goal', { type: 'string', describe: 'For debugging one course: go to this x,y,z inside it (in the course own coordinates) instead of its goal' })
     .option('name', { type: 'string', describe: 'Name for the results folder, instead of the time' })
+    .option('limit', { type: 'number', describe: 'The most seconds any run gets, for a quick look: courses with a longer timeout are cut to it. Courses that ask to stay alive keep theirs' })
     .parse();
 
 // skills search up to 64 blocks around the agent for blocks to collect. cells are far enough apart, and high
@@ -73,7 +80,8 @@ argv['rcon-port'] = argv['rcon-port'] ?? server?.rcon_port ?? 25576;
 argv['rcon-password'] = argv['rcon-password'] ?? server?.rcon_password ?? 'testpass';
 
 // with a human and no solutions named, the human runs alone
-const solution_names =list(argv.solutions ?? (argv.human ? '' : 'base'));
+// a solution can be a folder anywhere: --solutions base,smelt=C:/work/smelt
+const solution_names = list(argv.solutions ?? (argv.human ? '' : 'base')).map(nameSolution);
 // the held-out courses are only loaded when asked for
 const suite = await loadSuite(argv.suite, argv.set, { seed: argv.seed, lineups: argv.lineups });
 const courses = getCourses(list(argv.courses), list(argv.tags), suite.courses);
@@ -134,6 +142,7 @@ if (argv.agents && argv.agents > agents_each)
 if (argv.goal) {
     for (const course of solo_courses) course.goal = { reach: argv.goal.split(',').map(Number) };
 }
+if (argv.limit) for (const course of courses) if (!course.goal.survive) course.timeout = Math.min(course.timeout, argv.limit);
 const templates = new Map(courses.map(course => [course.name, voxelize(course)]));
 for (const [name, template] of templates) {
     if (template.problems.length) throw new Error(`Course ${name}: ${template.problems.join('; ')}`);
@@ -152,17 +161,20 @@ if (argv.spacing !== undefined) {
 const stamp = argv.name ?? new Date().toISOString().replace(/[:T]/g, '-').substring(0, 19) + (argv.slot ? `-slot${argv.slot}` : '');
 const out_dir = path.join(challenge_root, 'results', stamp);
 mkdirSync(path.join(out_dir, 'traces'), { recursive: true });
+rmSync(path.join(out_dir, 'results.jsonl'), { force: true }); // lines are added to it one by one: none of an earlier run by this name
 
 const newRcon = () => new Rcon(argv.host, argv['rcon-port'], argv['rcon-password']).connect();
 const [base_x, base_z] = argv.at.split(',').map(Number);
 const solutions = [];
 const cells = [];
 let stopping = false;
+let scripted = null; // the scripted model, for a suite that asks for it
 
 async function cleanup() {
     if (stopping) return;
     stopping = true;
     await Promise.all(solutions.map(solution => solution.stop()));
+    scripted?.close();
     for (const cell of cells) await cell.release().catch(() => {});
     for (const cell of cells) {
         await cell.unload().catch(() => {});
@@ -182,16 +194,18 @@ const admin = await newRcon().catch((err) => {
     console.error(`Could not reach RCON at ${argv.host}:${argv['rcon-port']} (${err.message}). Is the server running with RCON on? ${server ? '' : SETUP_HINT}`);
     process.exit(1);
 });
-for (const [name, old_name, value] of GAMERULES) {
-    const set = name === 'mob_griefing' ? suite.settings.mob_griefing : value; // the one rule a suite may choose
-    const reply = await admin.run(`gamerule ${name} ${set}`);
-    if (/^(Unknown|Incorrect)/.test(reply)) await admin.run(`gamerule ${old_name} ${set}`);
+// game rules and difficulty are kept for each dimension apart (Paper), and a course may be in another one
+const dimensions = ['', 'execute in minecraft:the_nether run ', 'execute in minecraft:the_end run '].slice(0, courses.some(course => course.place) ? 3 : 1);
+for (const dimension of dimensions) for (const [name, old_name, value] of GAMERULES) {
+    const set = name === 'mob_griefing' ? suite.settings.mob_griefing : name === 'keep_inventory' ? suite.settings.keep_inventory ?? value : value; // the rules a suite may choose
+    const reply = await admin.run(`${dimension}gamerule ${name} ${set}`);
+    if (/^(Unknown|Incorrect)/.test(reply)) await admin.run(`${dimension}gamerule ${old_name} ${set}`);
 }
 const difficulty = wanted_difficulty;
 const time_of_day = wanted_time;
 await admin.run(`time set ${time_of_day}`);
 await admin.run('weather clear');
-await admin.run(`difficulty ${difficulty}`);
+for (const dimension of dimensions) await admin.run(`${dimension}difficulty ${difficulty}`);
 // whoever is on the server when the run starts sees in the dark, given once for long enough and taken away when
 // the run ends. a person running the courses gets it again at each one, since a course starts by clearing effects
 const darkSight = (give) => admin.run(give ? 'effect give @a minecraft:night_vision 7200 0 true' : 'effect clear @a minecraft:night_vision').catch(() => {});
@@ -205,8 +219,13 @@ console.log(`${agents_each} agents per solution, ${agents_each * solution_names.
 console.log(`Difficulty ${difficulty}, time ${time_of_day}`);
 console.log(`Results in ${out_dir}\n`);
 
+// a suite of scenes has a scripted model behind its agents, and may give them modes of its own
+if (suite.settings.scripted_model) scripted = await new ScriptedModel(argv.think !== undefined ? argv.think * 1000 : suite.settings.scripted_model.think_ms).listen();
+// said to every solution, whatever its own default is, and written into every result. A version from before the
+// setting always finds blocks through rock
+const sight = argv.sight ?? suite.settings.sight ?? 'xray';
 // start every solution's agents at once, each agent with a cell of its own
-solution_names.forEach((name, index) => solutions.push(new Solution(name, { index, slot: argv.slot, agents: agents_each, host: argv.host, port: argv.port, out_dir })));
+solution_names.forEach((name, index) => solutions.push(new Solution(name, { index, slot: argv.slot, agents: agents_each, host: argv.host, port: argv.port, out_dir, modes: suite.settings.modes, coding: suite.settings.coding, sight, mind: argv.mind, model: scripted && ((agent) => scripted.profile(agent)) })));
 // a person takes the place of a solution's one agent: the same courses, the same measuring
 if (argv.human) solutions.push(new HumanSolution(argv.human, { rcon: await newRcon() }));
 const all_names = solutions.map(solution => solution.name);
@@ -271,9 +290,22 @@ for (const [i, solution] of solutions.entries()) {
     for (const agent of started[i]) {
         const n = cell_index++;
         const origin = [base_x + (n % CELLS_PER_ROW) * pitch[0], argv.y, base_z + (argv.slot * 8 + Math.floor(n / CELLS_PER_ROW)) * pitch[1]];
-        const cell = new Cell(await newRcon(), origin, cell_options);
+        let cell = new Cell(await newRcon(), origin, cell_options);
         cells.push(cell);
         cell_of.set(agent, cell);
+        // the framework remembers for minutes where it died, and takes no block within 10 of it. In the same cell the
+        // next course would be failed for the death in this one, so it is built in another, a row's length further on
+        const moveOn = async () => {
+            const old = cell;
+            cell = new Cell(old.rcon, [old.origin[0] + CELLS_PER_ROW * pitch[0], old.origin[1], old.origin[2]], cell_options);
+            await cell.prepare();
+            cells.push(cell);
+            cell_of.set(agent, cell);
+            await park(cell.rcon, agent, cell);
+            await old.release();
+            await old.unload();
+            cells.splice(cells.indexOf(old), 1);
+        };
         workers.push((async () => {
             // each worker prepares its own cell, so all the cells are made ready at the same time
             await cell.prepare();
@@ -290,20 +322,28 @@ for (const [i, solution] of solutions.entries()) {
                 times_run.set(course.name, (times_run.get(course.name) ?? 0) + 1);
                 let result;
                 try {
-                    result = await runJob({ course, repeat, solution, agent, cell, template: templates.get(course.name), night_vision: argv['night-vision'] });
+                    if (course.scene) result = await runScene({ course, repeat, solution, agent, cell, model: scripted });
+                    else result = await runJob({ course, repeat, solution, agent, cell, template: templates.get(course.name), night_vision: argv['night-vision'] });
                 } catch (err) {
-                    result = { solution: solution.name, course: course.name, repeat, agent, success: false, time: course.timeout, deaths: 0, damage: 0, still: 0, attempts: 0, griefed: 0, flooded: 0, progress: 0, score: 0, note: `runner error: ${err.message}`, trace: [] };
+                    result = { solution: solution.name, course: course.name, scene: course.scene, seed: course.seed, invalid: true, repeat, agent, success: false, time: course.timeout, deaths: 0, damage: 0, still: 0, attempts: 0, griefed: 0, flooded: 0, progress: 0, score: 0, note: `runner error: ${err.message}`, trace: [] };
                     console.error(err);
                 }
                 result.score ??= 0;
+                result.limit = course.timeout;
+                result.sight = sight;
+                result.until = Math.round((Date.now() - run_began) / 1000); // when it was over, in the time of load.json
                 const { trace, reports, ...row } = result;
-                writeFileSync(path.join(out_dir, 'traces', `${solution.name}.${course.name}.${repeat}.json`), JSON.stringify({ ...row, origin: cell.origin, reports, trace }));
+                writeFileSync(path.join(out_dir, 'traces', `${solution.name}.${course.name}.${repeat}.json`), JSON.stringify({ origin: cell.origin, ...row, reports, trace }));
                 results.push(row);
+                if (course.scene) appendFileSync(path.join(out_dir, 'results.jsonl'), resultLine(row));
                 // how far a failed run got: blocks from the goal at its closest, or items of those wanted
                 const got = row.targets ? `  killed ${row.kills}/${row.targets}` : row.success ? '' : row.items_wanted ? `  got ${row.items}/${row.items_wanted}` : row.closest != null ? `  closest ${row.closest} of ${row.start_distance} blocks` : '';
                 console.log(`[${results.length}/${total}] ${solution.name.padEnd(12)} ${course.name.padEnd(16)} ${row.success ? 'ok  ' : 'FAIL'} ${String(row.time).padStart(6)}s  score ${String(row.score).padStart(5)}${got}` +
                     `${row.deaths ? `  deaths ${row.deaths}` : ''}${row.damage ? `  dmg ${row.damage}` : ''}${row.still >= 5 ? `  still ${row.still}s` : ''}${row.griefed ? `  griefed ${row.griefed}` : ''}${row.flooded ? `  flooded ${row.flooded}` : ''}${row.note ? `  (${row.note.substring(0, 110)})` : ''}`);
-                writeFileSync(path.join(out_dir, 'results.json'), JSON.stringify({ args: argv, suite: suite.name, difficulty, time: time_of_day, courses: courses.map(c => c.name), results }, null, 1));
+                writeFileSync(path.join(out_dir, 'results.json'), JSON.stringify({ args: argv, suite: suite.name, sight, difficulty, time: time_of_day, courses: courses.map(c => c.name), results }, null, 1));
+                // after every try, so that a run cut short keeps the ones it had
+                if (suite.settings.lines) writeLines(path.join(out_dir, 'results.jsonl'), { suite, courses, results, load, run_began, set: argv.set });
+                if ((row.deaths || suite.settings.apart) && queue.length && !stopping && !solution.human) await moveOn().catch(err => console.error(`${agent} stays where it died: ${err.message}`));
             }
             // nothing left for this agent: take it out of its course and empty the cell, so it is plainly done
             workers_running--;
@@ -346,7 +386,7 @@ if (match_queue.length && !stopping) {
                 results.push(row);
                 console.log(`[${results.length}/${total}] ${row.solution.padEnd(12)} ${course.name.padEnd(16)} ${row.success ? 'won ' : row.deaths ? 'died' : 'draw'} ${String(row.time).padStart(6)}s  score ${String(row.score).padStart(5)}  place ${row.place}/${row.of}  dealt ${row.dealt}  took ${row.damage}  (${row.match}${row.note ? ': ' + row.note.substring(0, 80) : ''})`);
             }
-            writeFileSync(path.join(out_dir, 'results.json'), JSON.stringify({ args: argv, suite: suite.name, difficulty, time: time_of_day, courses: courses.map(c => c.name), results }, null, 1));
+            writeFileSync(path.join(out_dir, 'results.json'), JSON.stringify({ args: argv, suite: suite.name, sight, difficulty, time: time_of_day, courses: courses.map(c => c.name), results }, null, 1));
         }
         workers_running--;
         if (!stopping) await cell.clear().catch(() => {});

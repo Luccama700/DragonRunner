@@ -1,0 +1,8 @@
+name: ManyEnds
+version: '1'
+main: ManyEnds
+api-version: '1.21'
+load: POSTWORLD
+commands:
+  manyends:
+    description: Makes Ends of other seeds, or drops them

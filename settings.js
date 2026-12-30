@@ -12,7 +12,6 @@ const settings = {
         "./andy.json",
         // "./profiles/gpt.json",
         // "./profiles/claude.json",
-        // "./profiles/claude_code.json",
         // "./profiles/gemini.json",
         // "./profiles/llama.json",
         // "./profiles/qwen.json",
@@ -45,17 +44,25 @@ const settings = {
     "allow_vision": true, // allows vision model to interpret screenshots as inputs
     "blocked_actions" : [], // commands to disable and remove from docs. Ex: ["!setMode"]
     "code_timeout_mins": -1, // minutes code is allowed to run. -1 for no timeout
+    "code_stall_secs": 20, // seconds newAction code may go without changing anything before it is stopped, three times that if it only repeats itself. 0 to never stop it
     "relevant_docs_count": 5, // number of relevant code function docs to select for prompting. -1 for all
+
+    "code_memory_mb": 256, // the most a program the model writes may hold in buffers, which are outside the heap and its limit
+    "code_process_mb": 3000, // the process is ended, and started again, when it takes more than this while such a program runs. 0 for no limit
 
     "max_messages": 30, // max number of messages to keep in context
     "max_memory_chars": 4000, // length the agent is asked to keep its memory summary under. it is cut off at 1.5 times this
+    "max_history_chars": 300000, // and the most characters: older messages are summarized earlier when a few of them are very long
     "num_examples": 2, // number of examples to give to the model
     "max_commands": -1, // max number of commands that can be used in consecutive responses. -1 for no limit
+    "plan_ahead": true, // with a goal on and no cooldown in the profile: ask for the next command while a long one still runs
+    "start_early": true, // with a goal on: start the first command of a list while the model still writes the rest, if its api streams (anthropic)
     "show_command_syntax": "full", // "full", "shortened", or "none"
     "narrate_behavior": true, // chat simple automatic actions ('Picking up item!')
 
     "listen_cooldown": 1000, // ms to wait after a player's message before answering, so messages sent in a row are answered together. 0 to answer each at once
     "bot_view_distance": 8, // chunks around a bot that it asks the server for (the server's view-distance caps it). 0 for mineflayer's default, 12
+    "sight": "xray", // "xray": blocks are found and named also inside rock. "honest": only if they can be seen from where the bot is, or were seen before
     "spawn_timeout": 30, // num seconds allowed for the bot to spawn before throwing error. Increase when spawning takes a while.
     "block_place_delay": 0, // delay between placing blocks (ms) if using newAction. helps avoid bot being kicked by anti-cheat mechanisms on servers.
   

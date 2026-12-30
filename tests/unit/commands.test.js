@@ -6,6 +6,7 @@ import {
 } from '../../src/agent/commands/index.js';
 
 import { useVersion } from '../../src/utils/mcdata.js';
+import settings from '../../src/agent/settings.js';
 
 useVersion('1.21.1'); // block and item names are checked against the game data
 
@@ -15,7 +16,7 @@ test('runs the command in a block labeled command', () => {
     const message = 'On it!\n' + block('{"name": "goTo", "params": {"target": {"block_loc": [1, 64.5, -3]}, "closeness": 2}}');
     const command = parseCommandBlock(message);
     assert.equal(command.commandName, '!goTo');
-    assert.deepEqual(command.args, [{ block_loc: [1, 64, -3] }, 2, 64]);
+    assert.deepEqual(command.args, [{ block_loc: [1, 64, -3] }, 2, 64, false]);
     assert.equal(message.substring(0, command.start), 'On it!\n');
     assert.equal(command.end, message.length);
 });
@@ -71,12 +72,12 @@ test('reports bad commands clearly, so the model can fix them', () => {
 test('fills in optional params with their defaults', () => {
     assert.deepEqual(buildCommand('getCraftingPlan', { item_name: 'hopper' }).args, ['hopper', 1]);
     assert.deepEqual(parseLegacyCommand('!getCraftingPlan("hopper")').args, ['hopper', 1]);
-    assert.deepEqual(buildCommand('goTo', { target: { player: 'bob' } }).args, [{ player: 'bob' }, 3, 64]);
-    assert.deepEqual(buildCommand('goTo', { target: { player: 'bob' }, closeness: 0 }).args, [{ player: 'bob' }, 0, 64]);
-    assert.deepEqual(buildCommand('collectBlocks', { type: 'oak_log', num: null }).args, ['oak_log', 1]);
+    assert.deepEqual(buildCommand('goTo', { target: { player: 'bob' } }).args, [{ player: 'bob' }, 3, 64, false]);
+    assert.deepEqual(buildCommand('goTo', { target: { player: 'bob' }, closeness: 0 }).args, [{ player: 'bob' }, 0, 64, false]);
+    assert.deepEqual(buildCommand('collectBlocks', { type: 'oak_log', num: null }).args, ['oak_log', 1, undefined]);
     assert.deepEqual(buildCommand('follow', { target: { player: 'bob' }, seconds: -1 }).args, [{ player: 'bob' }, -1, 4]);
     assert.deepEqual(buildCommand('follow', { target: { entity_type: 'cow' }, seconds: 30, follow_dist: 2 }).args, [{ entity_type: 'cow' }, 30, 2]);
-    assert.deepEqual(parseLegacyCommand('!goTo("oak_log")').args, [{ block_type: 'oak_log' }, 3, 64]);
+    assert.deepEqual(parseLegacyCommand('!goTo("oak_log")').args, [{ block_type: 'oak_log' }, 3, 64, false]);
     // a default is not shown in chat as if it had been written
     assert.equal(formatCommand(buildCommand('goTo', { target: { player: 'bob' } })), 'goTo target=bob');
     assert.match(getCommandDocs({}), /closeness: \(number, optional, default 3\)/);
@@ -122,7 +123,7 @@ test('still parses the old syntax that players type, matching arguments to param
     assert.equal(containsLegacyCommand('Hey !stop that'), '!stop');
     assert.equal(containsLegacyCommand('Nothing to do here.'), null);
     assert.deepEqual(parseLegacyCommand('!blockAt(1, 64, -3)').args, [1, 64, -3]);
-    assert.deepEqual(parseLegacyCommand('!goTo("1, 64.5, -3", 2)').args, [{ block_loc: [1, 64, -3] }, 2, 64]);
+    assert.deepEqual(parseLegacyCommand('!goTo("1, 64.5, -3", 2)').args, [{ block_loc: [1, 64, -3] }, 2, 64, false]);
     assert.deepEqual(parseLegacyCommand("!setMode('hunting', false)").params, { mode_name: 'hunting', on: false });
     assert.deepEqual(parseLegacyCommand('!fillBlocks("oak_stairs[facing=north]", 0, 64, 0, 4, 64, 4)').args, ['oak_stairs[facing=north]', 0, 64, 0, 4, 64, 4]);
     assert.deepEqual(parseLegacyCommand('!stats').args, []);
@@ -167,7 +168,7 @@ test('describes every command as data, with what a form needs for each param', (
     const spec = getCommandSpec();
     const collect = spec.find(c => c.name === 'collectBlocks');
     assert.equal(collect.action, true);
-    assert.deepEqual(collect.params.map(p => [p.name, p.type, p.optional]), [['type', 'BlockName', false], ['num', 'int', true]]);
+    assert.deepEqual(collect.params.map(p => [p.name, p.type, p.optional]), [['type', 'BlockName', false], ['num', 'int', true], ['max_seconds', 'int', true]]);
     assert.equal(collect.params[1].default, 1);
     assert.equal(spec.find(c => c.name === 'putInChest').params[0].type, 'ItemCounts');
     assert.ok(collect.params.every(p => p.description));
@@ -233,7 +234,10 @@ test('the docs say how a target is written and what each one accepts', () => {
     assert.match(docs, /chest: \(target: block_loc, optional\)/);
     assert.deepEqual(getCommandSpec().find(c => c.name === 'attack').params[0].accepts, ['entity_type', 'entity_id', 'player']);
     assert.ok(commandExists('describeBlocks'));
-    assert.match(buildCommand('describeBlocks', { type: 'chest', num: 11 }).error, /\[1, 10\]/);
+    const many = buildCommand('describeBlocks', { type: 'chest', num: 11 }); // optional, so the most there is does
+    assert.deepEqual([many.params.num, many.note], [10, 'num can be 10 at the most, so that was used']);
+    assert.match(buildCommand('describeBlocks', { type: 'chest', num: 0 }).error, /\[1, 10\]/);
+    assert.match(buildCommand('getFlint', { num: 65 }).error, /\[1, 64\]/, 'what has to be given is not changed');
 });
 
 test('a target is found in the world, or the reason it is not is given', () => {
@@ -281,11 +285,11 @@ test('goTo, locate and lookAt take any kind of target, and the commands they rep
         assert.deepEqual(buildCommand(name, { target: { block_type: 'chest' } }).args[0], { block_type: 'chest' });
         assert.deepEqual(buildCommand(name, { target: { block_loc: [1, 64, -3] } }).args[0], { block_loc: [1, 64, -3] });
     }
-    assert.deepEqual(buildCommand('goTo', { target: { block_type: 'oak_log' }, search_range: 512 }).args, [{ block_type: 'oak_log' }, 3, 512]);
+    assert.deepEqual(buildCommand('goTo', { target: { block_type: 'oak_log' }, search_range: 512 }).args, [{ block_type: 'oak_log' }, 3, 512, false]);
     assert.deepEqual(buildCommand('locate', { target: { block_type: 'oak_log' } }).args, [{ block_type: 'oak_log' }, 64]);
     // what a player types: an entity type, then a block type, then a player's name
     assert.deepEqual(parseLegacyCommand('!goTo("cow")').args[0], { entity_type: 'cow' });
-    assert.deepEqual(parseLegacyCommand('!goTo("chest", 2)').args, [{ block_type: 'chest' }, 2, 64]);
+    assert.deepEqual(parseLegacyCommand('!goTo("chest", 2)').args, [{ block_type: 'chest' }, 2, 64, false]);
     assert.deepEqual(parseLegacyCommand('!goTo("sumixam0")').args[0], { player: 'sumixam0' });
     assert.deepEqual(parseLegacyCommand('!locate("player: cow")').args[0], { player: 'cow' });
     for (const gone of ['goToPlayer', 'searchForBlock', 'searchForEntity', 'lookAtPlayer', 'lookAtPosition'])
@@ -299,4 +303,44 @@ test('params have one name for one thing', () => {
     assert.deepEqual(buildCommand('goal', { prompt: 'Get wood.' }).args, ['Get wood.']);
     assert.deepEqual(buildCommand('getCraftingPlan', { item_name: 'hopper', num: 2 }).args, ['hopper', 2]);
     assert.deepEqual(buildCommand('tradeWithVillager', { villager: { entity_id: 5 }, index: 1, num: 3 }).args, [{ entity_id: 5 }, 1, 3]);
+});
+
+test('the docs are short, and still have every command, param, type and limit', () => {
+    const docs = getCommandDocs({});
+    // against everything written out, a line to a param, as it was: more commands may come, padding may not
+    const in_full = getCommandSpec().reduce((sum, { name, description, params }) =>
+        sum + `${name}: ${description}\nParams:\n`.length + params.reduce((all, param) => all + `${param.name}: (${param.type}) ${param.description}\n`.length, 0), 0);
+    const body = docs.length - docs.indexOf('\nwriteNote: '); // without how to use a command, which is no command's
+    assert.ok(body < in_full, `the docs are ${body} characters, and ${in_full} in full`);
+    const lines = new Map(docs.split('\n').map(line => [line.split(':')[0], line]));
+    const hidden = ['restart', 'clearChat', 'stfu']; // for the people running the bot
+    for (const { name, description, params } of getCommandSpec().filter(command => !hidden.includes(command.name))) {
+        const line = lines.get(name);
+        assert.ok(line?.includes(description.trim()), `${name} is not in the docs with its description`);
+        for (const param of params) {
+            const shown = line.match(new RegExp(`(?:Params: |; )${param.name}: \\(([^)]*)\\)`));
+            assert.ok(shown, `${name} has no ${param.name} in the docs`);
+            assert.equal(/optional/.test(shown[1]), param.optional, `${name} ${param.name}`);
+            if (param.default !== undefined) assert.ok(shown[1].includes(`default ${JSON.stringify(param.default)}`), `${name} ${param.name}`);
+        }
+    }
+    // a description that says something is kept, one that repeats the command's is not
+    assert.match(docs, /seconds: \(integer\) The number of seconds to stay\. -1 for forever/);
+    assert.match(docs, /This is NOT the number of output items/);
+    assert.match(docs, /recipient: \(string\) The name of the bot, or \* for all bots/); // a sign says something too
+    assert.match(docs, /text: \(string\) The fact, at most \d+ characters/);
+    assert.match(docs, /\nconsume: .* Params: item_name: \(string\)\n/);
+});
+
+test('newAction is only offered when code writing is on', () => {
+    const before = settings.allow_insecure_coding;
+    settings.allow_insecure_coding = false;
+    try {
+        assert.ok(!getCommandDocs({}).includes('\nnewAction:'));
+        settings.allow_insecure_coding = true;
+        assert.ok(getCommandDocs({}).includes('\nnewAction:'));
+    } finally {
+        if (before === undefined) delete settings.allow_insecure_coding;
+        else settings.allow_insecure_coding = before;
+    }
 });

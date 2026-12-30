@@ -27,6 +27,10 @@
 
 import { seeded } from '../../lib/cell.js';
 
+// these are about ways and digging, and their ore is buried in places the bot is meant to know: with "honest" it would
+// have to find it first. The speedrun suites and the tests in tests/agent run on the default, honest
+export const settings = { sight: 'xray' };
+
 import { PICK, AXE, SHOVEL, BLOCKS, FLOOR_JUNK, GROUND_PLANTS, lavaFloor, room, clutter, speckle, rough } from '../../lib/parts.js';
 // the held-out courses take these from here
 export { PICK, AXE, SHOVEL, BLOCKS, FLOOR_JUNK, GROUND_PLANTS, room, clutter };

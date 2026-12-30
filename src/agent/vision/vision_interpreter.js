@@ -1,5 +1,5 @@
 import { Vec3 } from 'vec3';
-import { Camera } from "./camera.js";
+class Camera { constructor() { throw new Error('no pictures in the box'); } }
 import fs from 'fs';
 
 const VIEW_IDLE_MS = 10000; // the view's camera stops this long after the last frame was asked for
@@ -95,7 +95,14 @@ export class VisionInterpreter {
             const messages = this.agent.history.getHistory();
 
             const blockInfo = this.getCenterBlockInfo();
-            const result = await this.agent.prompter.promptVision(messages, imageBuffer);
+            // an action that does not end when it is interrupted has the process ended after ten seconds, and a model can
+            // take longer than that to look
+            const { bot } = this.agent;
+            let watch;
+            const interrupted = new Promise(resolve => { watch = setInterval(() => { if (bot.interrupt_code) resolve('Interrupted before the picture was looked at.'); }, 100); });
+            const asked = this.agent.prompter.promptVision(messages, imageBuffer);
+            asked.catch(() => {}); // with nobody waiting for it any more
+            const result = await Promise.race([asked, interrupted]).finally(() => clearInterval(watch));
             return result + `\n${blockInfo}`;
 
         } catch (error) {

@@ -3,6 +3,7 @@
 
 import { voxelize } from './cell.js';
 import { MODES } from './solution.js';
+import { runInPlace } from './place.js';
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -89,6 +90,7 @@ export async function teleport(rcon, agent, where, dimension = null) {
 /** A course's goal in words, for a person running it: what an agent gets as a command. */
 function goalText(course, cell) {
     const goal = course.goal;
+    if (goal.text) return goal.text;
     if (goal.reach) return `Reach the gold block at ${cell.abs(goal.reach).join(' ')}`;
     if (goal.block) return `Put ${goal.block.is} on the emerald block`;
     if (goal.entities) return `Have ${goal.entities.count} ${goal.entities.type} in the course`;
@@ -111,11 +113,17 @@ export async function park(rcon, agent, cell) {
     await teleport(rcon, agent, `${lx + 0.5} ${ly} ${lz + 0.5}`);
 }
 
+/** Runs a job in its cell, or in the place its course asks for (lib/place.js). */
+export function runJob(job) {
+    if (!job.course.place || !job.solution.inGame(job.agent)) return runInCell(job);
+    return runInPlace(job, runInCell, () => park(job.cell.rcon, job.agent, job.cell));
+}
+
 /**
  * @param {object} job - course, repeat, solution (a Solution), agent (its name), cell (a Cell), template (the course voxelized).
  * @returns {object} the result row for this run.
  */
-export async function runJob(job) {
+async function runInCell(job) {
     const { course, solution, agent, cell } = job;
     const human = !!solution.human; // a player, who is told the goal and given no commands
     const rcon = cell.rcon;
@@ -156,7 +164,12 @@ export async function runJob(job) {
     await sleep((course.settle ?? 1) * 1000);
     await cell.killEntities(course.size, 'item');
     // the automatic behaviours this course wants on or off, over the usual ones
-    await Promise.all(Object.entries({ ...MODES, ...(course.modes ?? {}) }).map(([mode_name, on]) => solution.command(agent, 'setMode', { mode_name, on })));
+    const modes = { ...MODES, ...(course.modes ?? {}) };
+    const setModes = (wanted) => Promise.all(Object.entries(wanted).map(([mode_name, on]) => solution.command(agent, 'setMode', { mode_name, on })));
+    // course.calm: the agent does nothing by itself until the clock starts. Otherwise it goes at mobs that can not
+    // move yet, and at piglins, since it notes the gold it was just put in only every other second
+    const CALM = { aggression: false, self_defense: false, item_collecting: false };
+    await setModes(course.calm ? { ...modes, ...CALM } : modes);
 
     const start = cell.abs(course.start);
     const start_pos = [start[0] + 0.5, start[1], start[2] + 0.5];
@@ -201,6 +214,16 @@ export async function runJob(job) {
     // the goal, and the command that pursues it
     const goal_pos = goal.reach ? cell.abs(goal.reach).map((v, i) => i === 1 ? v : v + 0.5) : null;
     const radius = goal.radius ?? 2;
+    // goal.check: async (run) => how much of the goal holds, 0 to 1, asked of the server. 1 is the goal reached.
+    // goal.plan: (run) => ({ next }), made for each run: next() gives the command to send now, or null when it has none
+    const run = { rcon, cell, course, agent, solution, reports: result.reports, state: {} };
+    const plan = goal.plan && !human ? await goal.plan(run) : null;
+    if (plan?.used) result.plan = plan.used;
+    if (goal.check) await goal.check(run); // what it measures from is read before the clock starts
+    if (course.calm) {
+        await sleep(1000);
+        await setModes(Object.fromEntries(Object.keys(CALM).map(name => [name, modes[name]])));
+    }
     // a fight's enemies are asked for by kind, the nearest first. a course that only wants the agent to live gets no command at all
     const target_types = [...new Set(job.template.entities.filter(e => /ch_target/.test(e.nbt)).map(e => e.entity))];
     if (goal.kill) result.targets = await targetsLeft(rcon, cell, course.size);
@@ -234,6 +257,7 @@ export async function runJob(job) {
         solution.command(agent, command.name, command.params).then(() => { nudging = false; idle_since = null; });
     };
     const nextCommand = async () => {
+        if (plan) return plan.next();
         // a course's own command, or a function of the cell for one that names a place: (cell) => ({name, params}),
         // with cell.abs([x, y, z]) for a place in the course
         if (goal.command) return typeof goal.command === 'function' ? goal.command(cell) : goal.command;
@@ -273,6 +297,7 @@ export async function runJob(job) {
         running = true;
         if (human) return; // nothing to give, and so nothing to give again
         const command = await nextCommand();
+        if (!command && plan) { result.no_command = true; return; }
         if (!command) { running = !!goal.survive || !!goal.unprompted; return; }
         result.attempts++;
         solution.command(agent, command.name, command.params).then((res) => {
@@ -299,7 +324,7 @@ export async function runJob(job) {
         polls++;
         const elapsed = (Date.now() - began) / 1000;
         const pos = await position(rcon, agent);
-        if (pos && distance(pos, start_pos) > 150) {
+        if (pos && !course.travels && distance(pos, start_pos) > 150) {
             // it died and came back to life at the world's own spawn: the game does not use a spawn point that
             // has water or a block in it, which a course's start may have by then. Back to the start with it
             await teleport(rcon, agent, `${start_pos.join(' ')} -90 0`);
@@ -318,6 +343,12 @@ export async function runJob(job) {
             result.success = true; result.time = elapsed; break;
         }
         if (placed_goal && polls % 2 === 0 && await blockGoalMet()) { result.success = true; result.time = elapsed; break; }
+        if (goal.check && polls % 2 === 0) {
+            const met = await goal.check(run);
+            result.progress = Math.max(result.progress, met);
+            if (met >= 1) { result.success = true; result.time = elapsed; break; }
+        }
+        if (result.no_command) break; // nothing in this framework to send: the whole time counts, but nobody waits for it
         // goal.once: the command is given one time. When it ends the run is over, passed or not
         if (goal.once && !running && result.attempts >= 1) {
             await sleep(1000); // what it did has reached the server
@@ -341,8 +372,11 @@ export async function runJob(job) {
         }
         if (!running) { await sleep(500); await issue(); }
     }
-    // living to the end is the whole goal of a course that asks only that
-    if (goal.survive && !died) { result.success = true; result.time = course.timeout; }
+    // living to the end is the whole goal of a course that asks only that. An agent that was not in the world for part
+    // of it was out of reach, and has not shown that it can
+    const absent = /agent process restarted/.test(result.note);
+    if (goal.survive && absent) result.time = round1((Date.now() - began) / 1000);
+    else if (goal.survive && !died) { result.success = true; result.time = course.timeout; }
     // a person is told the moment it is over. the score follows, once what the course lost has been counted
     if (human) solution.show(agent, result.success ? 'Done!' : died ? 'You died' : 'Time is up', `${course.name}, ${round1(result.time)} s. Counting the score...`, 4);
 
@@ -351,6 +385,8 @@ export async function runJob(job) {
     result.time = round1(result.time);
     result.deaths = await score(rcon, agent, 'pf_deaths');
     result.damage = await score(rcon, agent, 'pf_dmg') / 10;
+    const health = (await rcon.run(`data get entity ${agent} Health`)).match(/(-?[\d.]+)f\s*$/);
+    result.hp_left = result.deaths > 0 ? 0 : health ? round1(Number(health[1])) : null;
     await rcon.run(`effect give ${agent} minecraft:resistance 60 255 true`);
     await rcon.run(`effect give ${agent} minecraft:fire_resistance 60 0 true`);
     if (goal_pos) {
@@ -378,6 +414,8 @@ export async function runJob(job) {
         result.progress = result.targets ? result.kills / result.targets : 0;
     }
     if (goal.survive) result.progress = Math.min(1, result.time / course.timeout);
+    // it can die between two looks, in the same moment its goal is met: a crystal's blast does both
+    if (course.fatal && result.deaths > 0) died = true;
     if (died) { result.success = false; result.note = (result.note + ' died').trim(); }
     if (result.success) {
         result.progress = 1;

@@ -2,7 +2,7 @@
 // real bot or its protocol client. Runs on the skill test bot, which has the same plugins as an agent's bot.
 
 import assert from 'node:assert/strict';
-import { makeBotFacade } from '../../src/agent/library/sandbox.js';
+import { makeBotFacade, makeSandbox } from '../../src/agent/library/sandbox.js';
 import { findReachable } from './reach.js';
 
 const EMITTER_METHODS = ['on', 'once', 'addListener', 'prependListener', 'prependOnceListener', 'removeListener', 'off', 'removeAllListeners', 'setMaxListeners'];
@@ -24,7 +24,9 @@ export const tests = [
             const trace = console.trace;
             console.trace = () => {};
             let result;
-            try { result = findReachable(makeBotFacade(bot), forbidden(bot), { maxPaths: 10, maxDepth: 16 }); }
+            const { bot: facade, unwrap } = makeSandbox(bot);
+            const real = (value) => { const own = unwrap(value); return own === bot ? value : own; }; // wrapped, the bot is what the program is given
+            try { result = findReachable(facade, forbidden(bot), { maxPaths: 10, maxDepth: 16, unwrap: real }); }
             finally { console.trace = trace; }
             assert.ok(!result.truncated, `stopped after ${result.visited} objects, raise maxNodes`);
             assert.deepEqual(result.found, [], `reachable from the facade (walked ${result.visited} objects):\n${describe(result.found)}`);
