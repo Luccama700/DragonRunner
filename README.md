@@ -13,7 +13,7 @@ It is a fork of [Mindcraft](https://github.com/mindcraft-bots/mindcraft).
 
 To get 4.9: `git checkout 4.9`, then `npm ci` and `node run.js 4.9`.
 
-4.9 has done worse than 4.8.1 so far. 14 tries with 4.9 and its follow-up 4.9.1 have ended. 5 of them reached the Nether. None got 14 pearls. In the same world, on the same difficulty, 4.8.1 reached the End in 4 of 4 tries. Part of that may be luck: the search for lava is the same code in both. So use 4.8.1 unless you want to work on the new parts.
+4.9 has done worse than 4.8.1 so far. 14 tries with 4.9 and its follow-up 4.9.1 have ended. 5 of them reached the Nether. None got 14 pearls. In the same world, on the same difficulty, 10 tries with 4.8.1 had ended by 30 December 2026: 7 reached the Nether, 4 reached the End, and 1 killed the dragon (the record run). 4.8.1 also won a practice run in a second world, in 2:18:36. Part of that may be luck: the search for lava is the same code in both. So use 4.8.1 unless you want to work on the new parts.
 
 ## The record (WR?)
 
