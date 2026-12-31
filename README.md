@@ -1,6 +1,6 @@
 # DragonRunner
 
-> **This branch is 4.9, a pre-release.** So far it has done worse than 4.8.1: 14 tries with 4.9 and its follow-up 4.9.1 have ended, 5 of them reached the Nether and none got 14 pearls. 4.8.1 reached the End in 4 of 4 tries. Same world, same difficulty. The stable version is 4.8.1, on the `main` branch.
+> **This branch is 4.9, a pre-release.** So far it has done worse than 4.8.1: 14 tries with 4.9 and its follow-up 4.9.1 have ended, 5 of them reached the Nether and none got 14 pearls. In the same world, on the same difficulty, 10 tries with 4.8.1 had ended by 30 December 2026: 7 reached the Nether, 4 reached the End, and 1 killed the dragon (the record run). The stable version is 4.8.1, on the `main` branch.
 
 DragonRunner is a Minecraft bot that lets a language model beat the game alone, from empty hands to the dead Ender Dragon. The model makes every decision. Our code does the walking, the digging and the reflexes.
 
